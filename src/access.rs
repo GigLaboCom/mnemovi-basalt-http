@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 /// The orders that change the card for everyone.
-const ADMIN_PATHS: [&str; 3] = ["/v1/load", "/v1/unload", "/v1/vram"];
+pub const ADMIN_PATHS: [&str; 3] = ["/v1/load", "/v1/unload", "/v1/vram"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

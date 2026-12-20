@@ -22,7 +22,7 @@ use serde_json::{json, Value};
 use tokio::time::timeout;
 use tracing::Instrument;
 
-use crate::access::{Denied, Guard};
+use crate::access::{Denied, Guard, ADMIN_PATHS};
 use crate::engine::{Done, Event, Failure, Finish, Handle, Running, State};
 use crate::machine::Machine;
 use crate::model::{Detokenizer, Model};
@@ -82,8 +82,16 @@ async fn source(Shared(server): Shared<Arc<Server>>, request: HttpRequest, next:
 /// Who asks, and whether they may: what is logged of the request names them.
 async fn authorize(Shared(server): Shared<Arc<Server>>, request: HttpRequest, next: Next) -> Response {
     let given = request.headers().get(header::AUTHORIZATION).and_then(|value| value.to_str().ok());
-    match server.guard.check(given, request.uri().path()) {
-        Ok(who) => next.run(request).instrument(tracing::info_span!("request", %who)).await,
+    let path = request.uri().path().to_owned();
+    match server.guard.check(given, &path) {
+        Ok(who) => {
+            let span = tracing::info_span!("request", %who);
+            if ADMIN_PATHS.contains(&path.as_str()) {
+                // The card is everyone's: who loaded, unloaded or lent it is told.
+                span.in_scope(|| tracing::info!("{path}"));
+            }
+            next.run(request).instrument(span).await
+        }
         Err(Denied::Role) => ApiError::forbidden("this order is for an administrator").into_response(),
         Err(Denied::Credentials) => {
             let mut response = ApiError::unauthorized().into_response();
