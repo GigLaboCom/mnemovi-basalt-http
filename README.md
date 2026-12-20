@@ -177,6 +177,12 @@ later); one with a picture it takes only as ids (`GENI`), which is what the
 tokenizer here is for. It came from [Wipemark](https://github.com/GigLaboCom/wipemark-app),
 by its owner's leave under this repository's licence.
 
+Basalt's engine reads a picture itself (`ENC`). Strata's has a program beside it
+for that, `strata-vision`: a run configuration that names it under `reader`
+(`exe`, `mmproj`, `gpu`, `max_tokens`, `env`, `ready_s`) has it started before
+the engine, asked between two answers, never during one, and ended with the
+engine. strata-http's README shows one.
+
 `tests/fixtures/qwen4.json` is the work of Qwen's own encoder, and
 `src/chat.rs` is held to it byte for byte (`scripts/chat-fixtures.py`);
 `tests/fixtures/tokens.json` is the same prompts by Basalt's own reference

@@ -2,6 +2,9 @@
 //!
 //! `basalt --serve` (and `strata --serve`) runs one request at a time over its standard input and
 //! output, so one task owns the process and takes jobs from a bounded queue.
+//! Strata's pictures are read by a second process, `strata-vision`, which the
+//! same task owns: it starts before the engine, ends with it, and reads only
+//! between two answers, never while the card is busy with one.
 //! A job whose client has gone is skipped, or stopped with `STOP` when it is
 //! the one running; an engine that dies is started again. Between two jobs the
 //! task takes orders: to load the model, to unload it, to lend video memory.
@@ -21,7 +24,7 @@ use tokio::time::{sleep, timeout, Instant};
 use tokio_util::sync::CancellationToken;
 
 use crate::chat::Prompt;
-use crate::config::RunConfig;
+use crate::config::{self, RunConfig};
 
 /// An engine at work that prints nothing for this long is stuck (Basalt's own
 /// server waits as long, for an answer and for a picture).
@@ -308,7 +311,7 @@ impl Engine {
                             tracing::error!("the engine is started again: {error:#}");
                             self.state.send_replace(State::Loading);
                             // Its memory on the card is free once it is gone.
-                            let _ = process.child.kill().await;
+                            process.kill().await;
                             wanted = Some(Why::Again);
                             continue;
                         }
@@ -440,6 +443,8 @@ struct Process {
     child: Child,
     input: ChildStdin,
     lines: Lines<BufReader<ChildStdout>>,
+    /// Strata's picture reader, where the configuration names one.
+    reader: Option<Reader>,
 }
 
 impl Process {
@@ -454,21 +459,45 @@ impl Process {
             () = cancel.cancelled() => return Ok(None),
             () = sleep(delay) => {}
         }
-        let mut process = Process::spawn(&config)?;
+        // The reader first, as Strata starts it: on the card, it takes its
+        // memory before the engine fills the rest with experts.
+        let reader = match &config.reader {
+            Some(wanted) => {
+                let mut reader = Reader::spawn(&config, wanted)?;
+                let ready = tokio::select! {
+                    () = cancel.cancelled() => None,
+                    ready = timeout(wanted.ready_within(), reader.ready()) => Some(ready),
+                };
+                let Some(ready) = ready else {
+                    reader.child.kill().await?;
+                    return Ok(None);
+                };
+                ready.context("the picture reader was not ready in time")??;
+                Some(reader)
+            }
+            None => None,
+        };
+        let mut process = Process::spawn(&config, reader)?;
         let ready = tokio::select! {
             () = cancel.cancelled() => None,
             ready = timeout(config.ready_within(), process.ready(text)) => Some(ready),
         };
         let Some(ready) = ready else {
             // Waited for: only then is its memory free.
-            process.child.kill().await?;
+            process.kill().await;
             return Ok(None);
         };
-        let context = ready.context("the engine was not ready in time")??;
+        let context = match ready.context("the engine was not ready in time") {
+            Ok(Ok(context)) => context,
+            Ok(Err(error)) | Err(error) => {
+                process.kill().await;
+                return Err(error);
+            }
+        };
         Ok(Some((process, context)))
     }
 
-    fn spawn(config: &RunConfig) -> Result<Process> {
+    fn spawn(config: &RunConfig, reader: Option<Reader>) -> Result<Process> {
         let mut command = Command::new(&config.exe);
         command
             .arg("--serve")
@@ -483,7 +512,15 @@ impl Process {
         let mut child = command.spawn().with_context(|| config.exe.display().to_string())?;
         let input = child.stdin.take().context("no standard input")?;
         let output = child.stdout.take().context("no standard output")?;
-        Ok(Process { child, input, lines: BufReader::new(output).lines() })
+        Ok(Process { child, input, lines: BufReader::new(output).lines(), reader })
+    }
+
+    /// The engine and its reader, gone and their memory free.
+    async fn kill(&mut self) {
+        let _ = self.child.kill().await;
+        if let Some(reader) = &mut self.reader {
+            let _ = reader.child.kill().await;
+        }
     }
 
     async fn ready(&mut self, text: bool) -> Result<u64> {
@@ -549,28 +586,41 @@ impl Process {
     /// rows each one takes. The inner error is the picture's own fault.
     async fn encode(&mut self, pictures: &[Vec<u8>]) -> Result<Result<Encoded, String>> {
         let dir = private_dir().context("no folder for the pictures")?;
-        let (picture, part, file) = (dir.path().join("picture"), dir.path().join("part"), dir.path().join("rows"));
+        let file = dir.path().join("rows");
         let mut all = tokio::fs::File::create(&file).await?;
         let mut rows = Vec::with_capacity(pictures.len());
         // One at a time: each `ENC` then has exactly one line for an answer.
         for bytes in pictures {
-            tokio::fs::write(&picture, bytes).await?;
-            let command = format!("ENC {} {}", quoted(&picture)?, quoted(&part)?);
-            let encoded = self
-                .reply(&command, |line| {
-                    let words = line.strip_prefix("ENC ")?;
-                    let rows = words.strip_prefix("OK ").and_then(|words| words.split(' ').next()?.parse().ok());
-                    Some(rows.ok_or_else(|| words.trim_start_matches("ERR").trim().to_owned()))
-                })
-                .await?;
-            match encoded {
-                Ok(count) => rows.push(count),
+            let read = match &mut self.reader {
+                Some(reader) => reader.read(bytes).await?,
+                None => self.read(bytes, dir.path()).await?,
+            };
+            match read {
+                Ok((count, part)) => {
+                    rows.push(count);
+                    all.write_all(&tokio::fs::read(&part).await?).await?;
+                }
                 Err(why) => return Ok(Err(why)),
             }
-            all.write_all(&tokio::fs::read(&part).await?).await?;
         }
         all.flush().await?;
         Ok(Ok(Encoded { _dir: dir, file, rows }))
+    }
+
+    /// A picture read by the engine itself, as Basalt's reads it: how many rows
+    /// it is, and the file of them in `dir`.
+    async fn read(&mut self, bytes: &[u8], dir: &Path) -> Result<Result<(usize, PathBuf), String>> {
+        let (picture, part) = (dir.join("picture"), dir.join("part"));
+        tokio::fs::write(&picture, bytes).await?;
+        let command = format!("ENC {} {}", quoted(&picture)?, quoted(&part)?);
+        let rows = self
+            .reply(&command, |line| {
+                let words = line.strip_prefix("ENC ")?;
+                let rows = words.strip_prefix("OK ").and_then(|words| words.split(' ').next()?.parse().ok());
+                Some(rows.ok_or_else(|| words.trim_start_matches("ERR").trim().to_owned()))
+            })
+            .await?;
+        Ok(rows.map(|rows| (rows, part)))
     }
 
     /// One request, to its `DONE` or `ERR`. `Err`: the process is of no more
@@ -650,6 +700,89 @@ impl Process {
         };
         if timeout(QUIT, drained).await.is_err() {
             tracing::warn!("the engine did not end in time and is killed");
+            let _ = self.child.kill().await;
+        }
+        if let Some(reader) = self.reader {
+            reader.quit().await;
+        }
+    }
+}
+
+/// `strata-vision`: `READY <width> …` once it has loaded, then for every
+/// `ENC <picture> <rows>` an `OK <rows> <columns> <lines> <ms>` or `ERR …`,
+/// until `QUIT`. It splits a line at its spaces and knows no quotes, so it
+/// runs in a folder of its own and is given the names in it.
+struct Reader {
+    child: Child,
+    input: ChildStdin,
+    lines: Lines<BufReader<ChildStdout>>,
+    dir: TempDir,
+}
+
+impl Reader {
+    fn spawn(config: &RunConfig, reader: &config::Reader) -> Result<Reader> {
+        let dir = private_dir().context("no folder for the picture reader")?;
+        let exe = config.absolute(&reader.exe)?;
+        let mut command = Command::new(&exe);
+        command
+            .args(reader.args(&config.absolute(&reader.mmproj)?))
+            .envs(&reader.env)
+            .current_dir(dir.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true);
+        let mut child = command.spawn().with_context(|| exe.display().to_string())?;
+        let input = child.stdin.take().context("no standard input")?;
+        let output = child.stdout.take().context("no standard output")?;
+        Ok(Reader { child, input, lines: BufReader::new(output).lines(), dir })
+    }
+
+    async fn ready(&mut self) -> Result<()> {
+        while let Some(line) = self.lines.next_line().await? {
+            if let Some(why) = line.strip_prefix("ERR") {
+                bail!("the picture reader did not start: {}", why.trim());
+            }
+            if line.starts_with("READY") {
+                return Ok(());
+            }
+        }
+        let status = self.child.wait().await?;
+        bail!("the picture reader ended before it was ready ({status}); its own words are above")
+    }
+
+    /// How many rows the picture is, and the file of them. The inner error is
+    /// the picture's own fault.
+    async fn read(&mut self, bytes: &[u8]) -> Result<Result<(usize, PathBuf), String>> {
+        tokio::fs::write(self.dir.path().join("picture"), bytes).await?;
+        self.input.write_all(b"ENC picture part\n").await?;
+        self.input.flush().await?;
+        let answer = async {
+            loop {
+                let line = self.lines.next_line().await?.context("the picture reader ended")?;
+                if let Some(why) = line.strip_prefix("ERR") {
+                    return anyhow::Ok(Err(why.trim().to_owned()));
+                }
+                if let Some(words) = line.strip_prefix("OK ") {
+                    let rows = words.split(' ').next().and_then(|rows| rows.parse().ok());
+                    return Ok(Ok(rows.context("the picture reader named no rows")?));
+                }
+            }
+        };
+        let rows: Result<usize, String> = timeout(SILENCE, answer)
+            .await
+            .with_context(|| format!("the picture reader said nothing for {} s", SILENCE.as_secs()))??;
+        Ok(rows.map(|rows| (rows, self.dir.path().join("part"))))
+    }
+
+    async fn quit(mut self) {
+        let _ = self.input.write_all(b"QUIT\n").await;
+        let _ = self.input.flush().await;
+        let drained = async {
+            while let Ok(Some(_)) = self.lines.next_line().await {}
+            self.child.wait().await
+        };
+        if timeout(QUIT, drained).await.is_err() {
+            tracing::warn!("the picture reader did not end in time and is killed");
             let _ = self.child.kill().await;
         }
     }
@@ -959,6 +1092,97 @@ mod tests {
             self.engine.await.unwrap().unwrap();
             std::fs::remove_file(&self.script).unwrap();
         }
+    }
+
+    /// An engine and Strata's picture reader as shell scripts in `dir`: the
+    /// engine keeps a copy of every rows' file it is named, the reader makes
+    /// one of `rows-of-<picture>;` and refuses a picture that says `broken`.
+    #[cfg(unix)]
+    fn with_reader(dir: &Path, reader_starts: &str) -> RunConfig {
+        use std::os::unix::fs::PermissionsExt;
+        let script = |name: &str, body: String| {
+            let path = dir.join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            path
+        };
+        let log = |name: &str| dir.join(name).display().to_string();
+        let engine = script(
+            "engine.sh",
+            format!(
+                "echo READY 100 stop\nwhile read line; do echo \"$line\" >> {engine}; case \"$line\" in \
+                 GENI*) set -- $line; cat \"$3\" >> {rows}; echo PP 1 1 1 1; echo DONE 0 1 0 0 stop;; \
+                 QUIT) exit 0;; esac; done\n",
+                engine = log("engine.log"),
+                rows = log("rows"),
+            ),
+        );
+        let reader = script(
+            "reader.sh",
+            format!(
+                "echo \"$@\" > {reader}\n{reader_starts}\nwhile read word picture part; do \
+                 echo \"$word $picture $part\" >> {reader}; case \"$word\" in \
+                 ENC) if [ \"$(cat \"$picture\")\" = broken ]; then echo ERR cannot read the image; \
+                 else printf \"rows-of-%s;\" \"$(cat \"$picture\")\" > \"$part\"; echo OK 2 1 2 3; fi;; \
+                 QUIT) exit 0;; esac; done\n",
+                reader = log("reader.log"),
+            ),
+        );
+        serde_json::from_value(json!({"exe": engine, "reader": {"exe": reader, "mmproj": dir.join("mmproj.gguf")}}))
+            .unwrap()
+    }
+
+    #[cfg(unix)]
+    fn picture(bytes: &[u8]) -> Request {
+        let input = Input::Ids { ids: vec![5, 9, 6], pads: vec![1], pictures: vec![bytes.to_vec()] };
+        Request { input, max_new: 1, sampling: Sampling::default(), grammar: None }
+    }
+
+    /// The reader starts before the engine, reads what the engine is then
+    /// named in `GENI`, and ends with it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_reader_beside_the_engine_reads_its_pictures_and_ends_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = with_reader(dir.path(), "echo stray words; echo READY 2048 own");
+        let shutdown = CancellationToken::new();
+        let (engine, mut handle) = Engine::new(config, false, 4, shutdown.clone());
+        let engine = tokio::spawn(engine.run(true));
+        handle.state.wait_for(|state| *state != State::Loading).await.unwrap();
+        let read = std::fs::read_to_string(dir.path().join("reader.log")).unwrap();
+        let mmproj = dir.path().join("mmproj.gguf").display().to_string();
+        assert_eq!(read, format!("--mmproj {mmproj} --max-tokens 300\n"));
+
+        let mut running = handle.submit(picture(b"pic")).unwrap();
+        assert!(matches!(running.events.recv().await, Some(Event::Accepted)));
+        assert!(matches!(running.events.recv().await, Some(Event::Done(_))));
+        let mut refused = handle.submit(picture(b"broken")).unwrap();
+        assert_eq!(
+            refused.events.recv().await,
+            Some(Event::Failed(Failure::Refused("a picture could not be read: cannot read the image".to_owned())))
+        );
+        assert!(matches!(handle.unload().await, Ok(None)));
+
+        let sent = std::fs::read_to_string(dir.path().join("engine.log")).unwrap();
+        let geni = sent.lines().next().unwrap();
+        assert!(geni.starts_with("GENI 1 /") && geni.ends_with(" 5,9,9,6"), "{geni}");
+        assert_eq!(std::fs::read_to_string(dir.path().join("rows")).unwrap(), "rows-of-pic;");
+        let read = std::fs::read_to_string(dir.path().join("reader.log")).unwrap();
+        assert_eq!(read.lines().skip(1).collect::<Vec<_>>(), ["ENC picture part", "ENC picture part", "QUIT  "]);
+        assert_eq!(sent.lines().last(), Some("QUIT"));
+        shutdown.cancel();
+        engine.await.unwrap().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_reader_that_does_not_start_is_told_with_its_words() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = with_reader(dir.path(), "echo ERR this GPU is not in the build; exit 1");
+        let (engine, _handle) = Engine::new(config, false, 4, CancellationToken::new());
+        let failed = engine.run(true).await.unwrap_err();
+        assert!(format!("{failed:#}").contains("the picture reader did not start: this GPU is not in the build"));
+        assert!(!dir.path().join("engine.log").exists());
     }
 
     /// An engine that stops talking but is slow to go: whoever hears of the
