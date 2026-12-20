@@ -306,6 +306,7 @@ impl Engine {
                         }
                         End::Died(error) => {
                             tracing::error!("the engine is started again: {error:#}");
+                            self.state.send_replace(State::Loading);
                             // Its memory on the card is free once it is gone.
                             let _ = process.child.kill().await;
                             wanted = Some(Why::Again);
@@ -391,10 +392,7 @@ impl Engine {
                     () = self.shutdown.cancelled() => return End::Shutdown,
                     line = process.line() => match line {
                         Ok(_) => continue,
-                        Err(error) => {
-                            self.state.send_replace(State::Loading);
-                            return End::Died(error);
-                        }
+                        Err(error) => return End::Died(error),
                     },
                     Some(order) = self.orders.recv() => match order {
                         Order::Load(reply) => {

@@ -413,6 +413,12 @@ async fn pictures_stand_where_the_message_has_them() {
     let dir = Path::new(line.split(' ').nth(1).unwrap()).parent().unwrap().to_owned();
     until(async || !dir.exists()).await;
 
+    for role in ["system", "assistant"] {
+        let (status, answer) = server.ask(json!({"messages": [{"role": role, "content": [picture("ab")]}]})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{role}");
+        assert_eq!(answer["error"]["message"], "messages: only a user's message may hold a picture");
+    }
+
     let broken = json!({"messages": [{"role": "user", "content": [picture("broken")]}]});
     let (status, answer) = server.ask(broken).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
