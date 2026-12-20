@@ -6,6 +6,7 @@
 mod chat;
 mod config;
 mod engine;
+mod machine;
 mod model;
 mod openai;
 pub mod pack;
@@ -80,6 +81,7 @@ pub async fn serve(program: &'static str, config: RunConfig, model: Model, optio
         api_key: options.api_key,
         queue_wait: options.queue_wait,
         requests: AtomicU64::new(0),
+        machine: tokio::task::spawn_blocking(machine::Machine::here).await?,
     }));
 
     let signalled = shutdown.clone();

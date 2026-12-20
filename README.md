@@ -133,6 +133,23 @@ it. Each order is answered when it is done, so the memory is free by then.
 | `POST /v1/unload` `{}` | end the engine |
 | `POST /v1/load` `{}` | load the model |
 
+`/v1/status` also names the computer the server runs on, so that an app tells
+"this computer" from another one whatever address it reached the server by:
+
+```json
+"machine": {"id": "3cc49d34…", "name": "office-pc", "addresses": ["192.168.1.10", "fe80::1"]}
+```
+
+* `id`: lowercase hex of SHA-256 over `mnemovi-companion-machine:` and the
+  system's machine id, trimmed and in lowercase (Linux `/etc/machine-id`, macOS
+  `IOPlatformUUID`, Windows `MachineGuid`). The id itself is never sent; where it
+  cannot be read, `id` is left out. For the id `ABC-def\n` it is
+  `3cc49d34e5e5ec1f77e299250cfbbf27821f51adb4e26bc36fe08682834f50c9`.
+* `name`: the host name. `addresses`: its addresses but loopback, IPv4 first,
+  read anew on each call.
+* Like every route but `/health`, it is answered only with the key, where one is
+  asked for.
+
 `{}` goes as JSON (`Content-Type: application/json`). `curl -X POST` with no
 body is taken too, but not from a page in a browser, which names its origin:
 so no site can unload the model unasked.

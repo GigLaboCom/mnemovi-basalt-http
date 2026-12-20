@@ -25,11 +25,14 @@ axum = "0.8"
 base64 = "0.22"
 clap = { version = "4", features = ["derive", "env"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
+gethostname = "1"
+if-addrs = "0.16"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
 # preserve_order: a JSON schema's properties reach the engine's grammar in the
 # order the client wrote them, which is the order the answer is written in.
 serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.11"
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "net", "process", "io-util", "signal", "sync", "time"] }
 tokio-util = "0.7"

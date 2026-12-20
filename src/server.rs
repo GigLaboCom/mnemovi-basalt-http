@@ -21,6 +21,7 @@ use serde_json::{json, Value};
 use tokio::time::timeout;
 
 use crate::engine::{Done, Event, Failure, Finish, Handle, Running, State};
+use crate::machine::Machine;
 use crate::model::{Detokenizer, Model};
 use crate::openai::{usage, ApiError, ChatRequest};
 use crate::stop::StopWatch;
@@ -42,6 +43,8 @@ pub struct Server {
     /// How long a request may wait for the ones before it.
     pub queue_wait: Duration,
     pub requests: AtomicU64,
+    /// The computer it runs on, for an app to tell it from another one.
+    pub machine: Machine,
 }
 
 pub fn router(server: Arc<Server>) -> Router {
@@ -95,7 +98,7 @@ async fn health(Shared(server): Shared<Arc<Server>>) -> Response {
 
 async fn status(Shared(server): Shared<Arc<Server>>) -> Json<Value> {
     let state = server.engine.state.borrow().clone();
-    let mut status = json!({"model": server.name, "vision": server.model.vision});
+    let mut status = json!({"model": server.name, "vision": server.model.vision, "machine": server.machine.json()});
     match state {
         State::Ready { context, memory } => {
             status["status"] = json!("loaded");

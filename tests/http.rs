@@ -527,6 +527,21 @@ async fn an_order_with_no_body_is_taken_from_a_client_that_is_no_page() {
     assert_eq!(post("/v1/vram").send().await.unwrap().status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
 }
 
+/// Which computer this is: a hash of its id, never the id, its name and its
+/// addresses but loopback.
+#[tokio::test]
+async fn the_status_names_the_machine() {
+    let server = Server::ready("machine", &[]).await;
+    let machine = &server.status().await["machine"];
+    assert!(machine["name"].is_string(), "{machine}");
+    let addresses = machine["addresses"].as_array().unwrap();
+    assert!(addresses.iter().all(|ip| ip != "127.0.0.1" && ip != "::1"), "{machine}");
+    if let Some(id) = machine.get("id") {
+        let id = id.as_str().unwrap();
+        assert!(id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()), "{id}");
+    }
+}
+
 /// What a page in a browser could send here unasked.
 #[tokio::test]
 async fn an_order_that_is_not_json_is_refused() {
