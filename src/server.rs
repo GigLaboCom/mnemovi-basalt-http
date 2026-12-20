@@ -1,0 +1,284 @@
+//! The routes: `/health`, `/v1/models`, `/v1/chat/completions`.
+
+use std::convert::Infallible;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use axum::extract::rejection::JsonRejection;
+use axum::extract::{Request as HttpRequest, State as Shared};
+use axum::http::{header, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use futures_util::stream;
+use serde_json::{json, Value};
+use tokio::time::timeout;
+
+use crate::engine::{Done, Event, Failure, Finish, Handle, Running, State};
+use crate::model::{Detokenizer, SamplingDefaults, Vocabulary};
+use crate::openai::{usage, ApiError, ChatRequest};
+use crate::stop::StopWatch;
+
+/// When a client is told to come back while the engine loads or is busy.
+const RETRY_AFTER_S: u64 = 10;
+
+pub struct Server {
+    pub engine: Handle,
+    pub vocabulary: Vocabulary,
+    pub sampling: SamplingDefaults,
+    pub grammar: bool,
+    pub model: String,
+    pub api_key: Option<String>,
+    /// How long a request may wait for the ones before it.
+    pub queue_wait: Duration,
+    pub requests: AtomicU64,
+}
+
+pub fn router(server: Arc<Server>) -> Router {
+    let api = Router::new()
+        .route("/v1/models", get(models))
+        .route("/v1/chat/completions", post(chat))
+        .route_layer(middleware::from_fn_with_state(server.clone(), authorize));
+    Router::new().route("/health", get(health)).merge(api).with_state(server)
+}
+
+async fn authorize(Shared(server): Shared<Arc<Server>>, request: HttpRequest, next: Next) -> Response {
+    let Some(key) = &server.api_key else {
+        return next.run(request).await;
+    };
+    let given = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .unwrap_or_default();
+    if same(given.as_bytes(), key.as_bytes()) {
+        next.run(request).await
+    } else {
+        ApiError::unauthorized().into_response()
+    }
+}
+
+/// Equality whose time does not tell where two keys part.
+fn same(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0, |differ, (a, b)| differ | (a ^ b)) == 0
+}
+
+async fn health(Shared(server): Shared<Arc<Server>>) -> Response {
+    let state = server.engine.state.borrow().clone();
+    match state {
+        State::Ready { context } => {
+            Json(json!({"status": "ok", "model": server.model, "context": context})).into_response()
+        }
+        State::Loading => (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"status": "loading"}))).into_response(),
+    }
+}
+
+async fn models(Shared(server): Shared<Arc<Server>>) -> Json<Value> {
+    Json(json!({
+        "object": "list",
+        "data": [{"id": server.model, "object": "model", "created": 0, "owned_by": "basalt"}],
+    }))
+}
+
+async fn chat(
+    Shared(server): Shared<Arc<Server>>,
+    body: Result<Json<ChatRequest>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let Json(body) = body.map_err(|rejection| ApiError::invalid(rejection.body_text()))?;
+    let stream = body.stream.unwrap_or(false);
+    let asked = body.check(server.sampling, server.grammar)?;
+    if *server.engine.state.borrow() == State::Loading {
+        return Err(ApiError::busy("the model is loading", RETRY_AFTER_S));
+    }
+    let mut running = server
+        .engine
+        .submit(asked.request)
+        .ok_or_else(|| ApiError::busy("too many requests are waiting", RETRY_AFTER_S))?;
+    // Nothing is answered before the engine has taken the request, so that a
+    // prompt too long or a schema refused is a status, not a broken stream.
+    let first = timeout(server.queue_wait, running.events.recv())
+        .await
+        .map_err(|_| ApiError::busy("the requests before this one took too long", RETRY_AFTER_S))?;
+    match first {
+        Some(Event::Failed(failure)) => return Err(ApiError::failed(failure)),
+        Some(_) => {}
+        None => return Err(ApiError::busy("the engine is being started again", RETRY_AFTER_S)),
+    }
+    let reply = Reply {
+        running,
+        text: Detokenizer::default(),
+        watch: StopWatch::new(asked.stop),
+        met: false,
+        last: None,
+        server: server.clone(),
+    };
+    let number = server.requests.fetch_add(1, Ordering::Relaxed);
+    let head = Head {
+        id: format!("chatcmpl-{}-{number}", std::process::id()),
+        created: SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |now| now.as_secs()),
+        model: server.model.clone(),
+    };
+    if stream {
+        Ok(streamed(reply, head, asked.include_usage))
+    } else {
+        whole(reply, &head).await
+    }
+}
+
+struct Head {
+    id: String,
+    created: u64,
+    model: String,
+}
+
+impl Head {
+    fn object(&self, object: &str, choices: Value, usage: Option<Value>) -> Value {
+        let mut value = json!({
+            "id": self.id,
+            "object": object,
+            "created": self.created,
+            "model": self.model,
+            "choices": choices,
+        });
+        if let Some(usage) = usage {
+            value["usage"] = usage;
+        }
+        value
+    }
+
+    fn chunk(&self, delta: Value, finish: Option<&str>) -> Value {
+        let choices = json!([{"index": 0, "delta": delta, "finish_reason": finish}]);
+        self.object("chat.completion.chunk", choices, None)
+    }
+}
+
+async fn whole(mut reply: Reply, head: &Head) -> Result<Response, ApiError> {
+    let mut text = String::new();
+    loop {
+        match reply.next().await {
+            Piece::Text(piece) => text.push_str(&piece),
+            Piece::End { finish, done } => {
+                let choices = json!([{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": text},
+                    "finish_reason": finish,
+                }]);
+                return Ok(Json(head.object("chat.completion", choices, Some(usage(&done)))).into_response());
+            }
+            Piece::Failed(failure) => return Err(ApiError::failed(failure)),
+        }
+    }
+}
+
+fn streamed(reply: Reply, head: Head, include_usage: bool) -> Response {
+    let opening = head.chunk(json!({"role": "assistant", "content": ""}), None).to_string();
+    let first = stream::iter([opening]);
+    let rest = stream::unfold(Some((reply, head)), move |state| async move {
+        let (mut reply, head) = state?;
+        Some(match reply.next().await {
+            Piece::Text(text) => {
+                let chunk = head.chunk(json!({"content": text}), None).to_string();
+                (vec![chunk], Some((reply, head)))
+            }
+            Piece::End { finish, done } => {
+                let mut chunks = vec![head.chunk(json!({}), Some(finish)).to_string()];
+                if include_usage {
+                    chunks.push(head.object("chat.completion.chunk", json!([]), Some(usage(&done))).to_string());
+                }
+                chunks.push("[DONE]".to_owned());
+                (chunks, None)
+            }
+            // The status has gone out: the error is the stream's last event,
+            // and there is no [DONE] after it.
+            Piece::Failed(failure) => (vec![ApiError::failed(failure).body().to_string()], None),
+        })
+    });
+    let events = stream::StreamExt::chain(first, stream::StreamExt::flat_map(rest, stream::iter));
+    let events = stream::StreamExt::map(events, |data| Ok::<_, Infallible>(SseEvent::default().data(data)));
+    Sse::new(events).keep_alive(KeepAlive::default()).into_response()
+}
+
+enum Piece {
+    Text(String),
+    End { finish: &'static str, done: Done },
+    Failed(Failure),
+}
+
+/// An answer as it comes: tokens to text, held to the stop sequences. Dropped
+/// before its end, it stops the engine.
+struct Reply {
+    running: Running,
+    text: Detokenizer,
+    watch: StopWatch,
+    /// A stop sequence was met: what still comes is not the answer's.
+    met: bool,
+    /// The end, once it is known and the last text has gone out before it.
+    last: Option<Done>,
+    server: Arc<Server>,
+}
+
+impl Reply {
+    async fn next(&mut self) -> Piece {
+        loop {
+            if let Some(done) = self.last.take() {
+                return self.end(done);
+            }
+            let text = match self.running.events.recv().await {
+                Some(Event::Accepted) => continue,
+                Some(Event::Token(_)) if self.met => continue,
+                Some(Event::Token(id)) => {
+                    let text = self.text.push(self.server.vocabulary.bytes(id));
+                    self.watched(&text)
+                }
+                Some(Event::Done(done)) => {
+                    self.last = Some(done);
+                    if self.met {
+                        continue;
+                    }
+                    let rest = self.text.finish();
+                    let text = self.watched(rest);
+                    if self.met {
+                        text
+                    } else {
+                        text + &self.watch.finish()
+                    }
+                }
+                Some(Event::Failed(failure)) => return Piece::Failed(failure),
+                None => return Piece::Failed(Failure::Engine("the engine ended during the request".to_owned())),
+            };
+            if !text.is_empty() {
+                return Piece::Text(text);
+            }
+        }
+    }
+
+    fn watched(&mut self, text: &str) -> String {
+        let (text, met) = self.watch.push(text);
+        if met {
+            self.met = true;
+            self.running.stop.cancel();
+        }
+        text
+    }
+
+    fn end(&self, done: Done) -> Piece {
+        let finish = match done.finish {
+            Finish::Length if !self.met => "length",
+            _ => "stop",
+        };
+        tracing::info!(
+            prompt = done.prompt,
+            reused = done.reused,
+            generated = done.generated,
+            prompt_ms = done.prompt_ms,
+            decode_ms = done.decode_ms,
+            finish,
+            "answered"
+        );
+        Piece::End { finish, done }
+    }
+}
