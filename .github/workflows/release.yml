@@ -1,5 +1,6 @@
-# The binaries. A tag vX.Y.Z builds them, checks them and leaves a draft release;
-# a person signs its release.json, on the machine that keeps the key, and publishes it. By hand (workflow_dispatch) the files stay with the run.
+# The binaries. A tag vX.Y.Z builds them, checks them and leaves a draft release.
+# Its owner signs release.json, on the machine that keeps the key, and publishes it.
+# By hand (workflow_dispatch) the files stay with the run.
 #
 # File names hold no version, so that the newest are always at
 # https://github.com/GigLaboCom/mnemovi-basalt-http/releases/latest/download/<file>
