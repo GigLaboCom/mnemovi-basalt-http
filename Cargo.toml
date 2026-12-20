@@ -26,6 +26,7 @@ base64 = "0.22"
 clap = { version = "4", features = ["derive", "env"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 gethostname = "1"
+getrandom = "0.4"
 if-addrs = "0.16"
 regex = "1"
 serde = { version = "1", features = ["derive"] }

@@ -302,6 +302,14 @@ impl ApiError {
         }
     }
 
+    /// Who asks is known, but may not do this, or not from where they are.
+    pub fn forbidden(message: &str) -> ApiError {
+        ApiError {
+            code: Some("permission_denied"),
+            ..ApiError::new(StatusCode::FORBIDDEN, "invalid_request_error", message.to_owned())
+        }
+    }
+
     /// Nothing is wrong with the request: 503, and when to come back. Never
     /// 429, which clients read as a quota of their own.
     pub fn busy(message: &str, retry_after: u64) -> ApiError {

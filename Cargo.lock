@@ -135,6 +135,7 @@ dependencies = [
  "clap",
  "futures-util",
  "gethostname",
+ "getrandom",
  "if-addrs",
  "regex",
  "reqwest",

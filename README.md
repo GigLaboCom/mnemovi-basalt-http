@@ -77,8 +77,10 @@ Basalt 0.10.0, RTX 5070 Ti 16 GB).
 | option | environment | default | |
 |---|---|---|---|
 | `--config` | `BASALT_HTTP_CONFIG` | | the run configuration |
-| `--bind` | `BASALT_HTTP_BIND` | `127.0.0.1:8089` | any address but loopback needs a key |
-| | `BASALT_HTTP_API_KEY` | none | asked for as `Authorization: Bearer …` |
+| `--bind` | `BASALT_HTTP_BIND` | `127.0.0.1:8089` | any address but loopback needs a key or `--access` |
+| | `BASALT_HTTP_API_KEY` | none | asked for as `Authorization: Bearer …`; an admin |
+| `--access` | `BASALT_HTTP_ACCESS` | none | who may use it: see [In a company network](#in-a-company-network) |
+| `--allow` | `BASALT_HTTP_ALLOW` | all | the only addresses requests are taken from, comma-separated; loopback always |
 | `--queue` | `BASALT_HTTP_QUEUE` | 16 | requests that may wait |
 | `--queue-wait` | `BASALT_HTTP_QUEUE_WAIT` | 120 | seconds one may wait |
 | `--unloaded` | `BASALT_HTTP_UNLOADED` | off | start without the model |
@@ -86,6 +88,50 @@ Basalt 0.10.0, RTX 5070 Ti 16 GB).
 
 `RUST_LOG` sets the log (`info`). A request is logged by its sizes and
 times, never by its text.
+
+## In a company network
+
+One machine with the card, for the people on a list. None of it is on unless
+asked for.
+
+```sh
+sudo -u basalt basalt-http access add anna --file /etc/mnemovi/access.json
+sudo -u basalt basalt-http access add boris --admin --file /etc/mnemovi/access.json
+sudo -u basalt basalt-http access remove anna --file /etc/mnemovi/access.json
+sudo -u basalt basalt-http access list --file /etc/mnemovi/access.json
+```
+
+`access add` prints the token once, with the line to paste into MnemoVi
+(`--address host:port` where the host name is not how people reach it). The
+file keeps only the tokens' SHA-256, for its owner's eyes; the server reads it
+again when it changes, so `remove` needs no restart. A client sends
+`Authorization: Bearer <token>`, or Basic with the name and the token.
+
+A `user` asks (`/v1/chat/completions`, `/v1/models`, `/v1/status`); only an
+`admin`, and the key, load, unload and lend the card, so that no one person
+unloads the model for everyone (403 for the others). `--allow
+192.168.1.0/24,fd00::/8` takes requests from those addresses only; loopback
+always. The log names who asked, never the token.
+
+```ini
+# /etc/systemd/system/basalt-http.service
+[Unit]
+Description=basalt-http
+After=network-online.target
+
+[Service]
+User=basalt
+# BASALT_HTTP_API_KEY=…, an administrator's own key; mode 0600
+EnvironmentFile=/etc/mnemovi/basalt-http.env
+ExecStart=/opt/basalt-http/basalt-http --config /opt/basalt-http/basalt.run.json --bind 0.0.0.0:8089 --access /etc/mnemovi/access.json --allow 192.168.1.0/24
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Without HTTPS a token crosses the network in plain text: for HTTPS put Caddy in
+front (`reverse_proxy 127.0.0.1:8089`, with `--bind 127.0.0.1:8089`).
 
 ## What it answers
 

@@ -527,6 +527,61 @@ async fn an_order_with_no_body_is_taken_from_a_client_that_is_no_page() {
     assert_eq!(post("/v1/vram").send().await.unwrap().status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
 }
 
+/// `access add` makes a token for each person; a user asks, an admin also
+/// loads and unloads; Bearer or Basic; taking someone off needs no restart.
+#[tokio::test]
+async fn an_access_list_lets_people_in_as_their_role_allows() {
+    let dir = scratch("access-list");
+    let file = dir.join("access.json");
+    let access = |words: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_basalt-http"))
+            .arg("access")
+            .args(words)
+            .arg("--file")
+            .arg(&file)
+            .env_remove("BASALT_HTTP_CONFIG")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let token = |printed: String| printed.lines().last().unwrap().rsplit(' ').next().unwrap().to_owned();
+    let anna = token(access(&["add", "anna"]));
+    let boris = token(access(&["add", "boris", "--admin"]));
+    assert_eq!(access(&["list"]), "anna\tuser\nboris\tadmin\n");
+
+    let options = ["--access", file.to_str().unwrap(), "--allow", "10.0.0.0/8,fd00::/8"];
+    let server = Server::start("access", &options, &[], &[("BASALT_HTTP_API_KEY", "key")]);
+    server.until_ready().await;
+    let url = |path: &str| format!("{}{path}", server.base);
+    let status = |response: Response| response.status();
+
+    let refused = server.get("/v1/models").await;
+    assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(refused.headers()["www-authenticate"], "Bearer, Basic realm=\"mnemovi-companion\"");
+    let models = server.client.get(url("/v1/models")).bearer_auth(&anna).send().await.unwrap();
+    assert_eq!(status(models), StatusCode::OK);
+    let basic = server.client.get(url("/v1/status")).basic_auth("anna", Some(&anna)).send().await.unwrap();
+    assert_eq!(status(basic), StatusCode::OK);
+    let wrong_name = server.client.get(url("/v1/status")).basic_auth("boris", Some(&anna)).send().await.unwrap();
+    assert_eq!(status(wrong_name), StatusCode::UNAUTHORIZED);
+
+    let unload = |token: &str| server.client.post(url("/v1/unload")).bearer_auth(token).json(&json!({})).send();
+    let forbidden = unload(&anna).await.unwrap();
+    assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+    let error: Value = forbidden.json().await.unwrap();
+    assert_eq!(error["error"]["code"], "permission_denied", "{error}");
+    assert_eq!(status(unload(&boris).await.unwrap()), StatusCode::OK);
+    let load = server.client.post(url("/v1/load")).bearer_auth("key").json(&json!({})).send().await.unwrap();
+    assert_eq!(status(load), StatusCode::OK);
+
+    access(&["remove", "anna"]);
+    let gone = server.client.get(url("/v1/models")).bearer_auth(&anna).send().await.unwrap();
+    assert_eq!(status(gone), StatusCode::UNAUTHORIZED);
+    let kept = server.client.get(url("/v1/models")).bearer_auth(&boris).send().await.unwrap();
+    assert_eq!(status(kept), StatusCode::OK);
+}
+
 /// Which computer this is: a hash of its id, never the id, its name and its
 /// addresses but loopback.
 #[tokio::test]

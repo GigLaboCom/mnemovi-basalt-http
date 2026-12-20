@@ -3,14 +3,15 @@
 //! `/v1/unload`, `/v1/vram`.
 
 use std::convert::Infallible;
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::body::Body as HttpBody;
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{DefaultBodyLimit, FromRequest, Request as HttpRequest, State as Shared};
-use axum::http::{header, StatusCode};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequest, Request as HttpRequest, State as Shared};
+use axum::http::{header, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -19,7 +20,9 @@ use axum::{Json, Router};
 use futures_util::stream;
 use serde_json::{json, Value};
 use tokio::time::timeout;
+use tracing::Instrument;
 
+use crate::access::{Denied, Guard};
 use crate::engine::{Done, Event, Failure, Finish, Handle, Running, State};
 use crate::machine::Machine;
 use crate::model::{Detokenizer, Model};
@@ -39,7 +42,8 @@ pub struct Server {
     pub grammar: bool,
     /// What the model is called in an answer.
     pub name: String,
-    pub api_key: Option<String>,
+    /// Who may ask, and from where.
+    pub guard: Guard,
     /// How long a request may wait for the ones before it.
     pub queue_wait: Duration,
     pub requests: AtomicU64,
@@ -57,29 +61,37 @@ pub fn router(server: Arc<Server>) -> Router {
         .route("/v1/vram", post(vram))
         .layer(DefaultBodyLimit::max(BODY_BYTES))
         .route_layer(middleware::from_fn_with_state(server.clone(), authorize));
-    Router::new().route("/health", get(health)).merge(api).with_state(server)
+    Router::new()
+        .route("/health", get(health))
+        .merge(api)
+        .layer(middleware::from_fn_with_state(server.clone(), source))
+        .with_state(server)
 }
 
-async fn authorize(Shared(server): Shared<Arc<Server>>, request: HttpRequest, next: Next) -> Response {
-    let Some(key) = &server.api_key else {
+/// Only from the addresses let in, if any are named: before anything else,
+/// `/health` too. The address is the connection's own, never a header's.
+async fn source(Shared(server): Shared<Arc<Server>>, request: HttpRequest, next: Next) -> Response {
+    let peer = request.extensions().get::<ConnectInfo<SocketAddr>>().map(|ConnectInfo(peer)| peer.ip());
+    if server.guard.source(peer) {
         return next.run(request).await;
-    };
-    let given = request
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-        .unwrap_or_default();
-    if same(given.as_bytes(), key.as_bytes()) {
-        next.run(request).await
-    } else {
-        ApiError::unauthorized().into_response()
     }
+    tracing::warn!(peer = ?peer, "refused: the address is not on the allow list");
+    ApiError::forbidden("requests from this address are not taken").into_response()
 }
 
-/// Equality whose time does not tell where two keys part.
-fn same(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0, |differ, (a, b)| differ | (a ^ b)) == 0
+/// Who asks, and whether they may: what is logged of the request names them.
+async fn authorize(Shared(server): Shared<Arc<Server>>, request: HttpRequest, next: Next) -> Response {
+    let given = request.headers().get(header::AUTHORIZATION).and_then(|value| value.to_str().ok());
+    match server.guard.check(given, request.uri().path()) {
+        Ok(who) => next.run(request).instrument(tracing::info_span!("request", %who)).await,
+        Err(Denied::Role) => ApiError::forbidden("this order is for an administrator").into_response(),
+        Err(Denied::Credentials) => {
+            let mut response = ApiError::unauthorized().into_response();
+            let challenge = HeaderValue::from_static("Bearer, Basic realm=\"mnemovi-companion\"");
+            response.headers_mut().insert(header::WWW_AUTHENTICATE, challenge);
+            response
+        }
+    }
 }
 
 /// 200 where a request would be taken: loaded, or loaded by the request.
@@ -220,6 +232,7 @@ async fn chat(Shared(server): Shared<Arc<Server>>, body: Body<ChatRequest>) -> R
         met: false,
         last: None,
         server: server.clone(),
+        span: tracing::Span::current(),
     };
     let number = server.requests.fetch_add(1, Ordering::Relaxed);
     let head = Head {
@@ -324,6 +337,8 @@ struct Reply {
     /// The end, once it is known and the last text has gone out before it.
     last: Option<Done>,
     server: Arc<Server>,
+    /// The request's: a streamed answer ends after its handler has.
+    span: tracing::Span,
 }
 
 impl Reply {
@@ -375,6 +390,7 @@ impl Reply {
             Finish::Length if !self.met => "length",
             _ => "stop",
         };
+        let _request = self.span.enter();
         tracing::info!(
             prompt = done.prompt,
             reused = done.reused,

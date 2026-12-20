@@ -3,6 +3,7 @@
 //! The program here is Basalt's; `strata-http` is the same server over the
 //! other engine, with its own way to read a model.
 
+pub mod access;
 mod chat;
 mod config;
 mod engine;
@@ -15,6 +16,7 @@ mod stop;
 mod tokenizer;
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use std::time::Duration;
@@ -30,6 +32,10 @@ pub struct Options {
     /// Where to listen. Any address but loopback needs a key.
     pub bind: SocketAddr,
     pub api_key: Option<String>,
+    /// Who may use it, read again when it changes; see [`access`].
+    pub access: Option<PathBuf>,
+    /// The addresses requests may come from, loopback aside.
+    pub allow: Vec<access::Net>,
     /// How many requests may wait.
     pub queue: usize,
     /// How long one may wait.
@@ -57,9 +63,10 @@ pub fn log() {
 /// An address that cannot be listened on, or an engine that does not start
 /// with the server.
 pub async fn serve(program: &'static str, config: RunConfig, model: Model, options: Options) -> Result<()> {
+    let guard = access::Guard::new(options.api_key, options.access, options.allow)?;
     ensure!(
-        options.bind.ip().is_loopback() || options.api_key.is_some(),
-        "{} is reachable from outside this machine: set {}_API_KEY",
+        options.bind.ip().is_loopback() || guard.closed(),
+        "{} is reachable from outside this machine: set {}_API_KEY or --access",
         options.bind,
         program.to_uppercase().replace('-', "_")
     );
@@ -78,7 +85,7 @@ pub async fn serve(program: &'static str, config: RunConfig, model: Model, optio
         model,
         grammar,
         name,
-        api_key: options.api_key,
+        guard,
         queue_wait: options.queue_wait,
         requests: AtomicU64::new(0),
         machine: tokio::task::spawn_blocking(machine::Machine::here).await?,
@@ -110,7 +117,9 @@ pub async fn serve(program: &'static str, config: RunConfig, model: Model, optio
         }
     });
     tracing::info!("listening on http://{address}");
-    axum::serve(listener, router).with_graceful_shutdown(shutdown.cancelled_owned()).await?;
+    axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>())
+        .with_graceful_shutdown(shutdown.cancelled_owned())
+        .await?;
     engine.await?
 }
 
