@@ -504,6 +504,29 @@ async fn a_load_that_fails_is_told_and_the_server_stays() {
     assert!(server.status().await["error"].as_str().unwrap().contains("did not start"));
 }
 
+/// `curl -X POST` with no body: an order all the same. A page in a browser
+/// names its origin, and then the body must be `{}` as JSON.
+#[tokio::test]
+async fn an_order_with_no_body_is_taken_from_a_client_that_is_no_page() {
+    let server = Server::ready("bare", &[]).await;
+    let post = |path: &str| server.client.post(format!("{}{path}", server.base));
+    let page = post("/v1/unload").header("Origin", "https://example.com").send().await.unwrap();
+    assert_eq!(page.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    assert_eq!(server.status().await["status"], "loaded");
+    let bare = post("/v1/unload").send().await.unwrap();
+    assert_eq!(bare.status(), StatusCode::OK);
+    assert_eq!(bare.json::<Value>().await.unwrap(), json!({"status": "unloaded"}));
+    assert_eq!(server.order("/v1/load", json!({})).await.0, StatusCode::OK);
+    assert_eq!(server.order("/v1/unload", json!({"x": 1})).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(server.status().await["status"], "loaded");
+    assert_eq!(
+        post("/v1/load").header("Content-Type", "application/json").send().await.unwrap().status(),
+        StatusCode::OK
+    );
+    // Lending memory still needs its words.
+    assert_eq!(post("/v1/vram").send().await.unwrap().status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+}
+
 /// What a page in a browser could send here unasked.
 #[tokio::test]
 async fn an_order_that_is_not_json_is_refused() {

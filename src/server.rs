@@ -7,8 +7,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use axum::body::Body as HttpBody;
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{DefaultBodyLimit, Request as HttpRequest, State as Shared};
+use axum::extract::{DefaultBodyLimit, FromRequest, Request as HttpRequest, State as Shared};
 use axum::http::{header, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
@@ -111,11 +112,37 @@ async fn status(Shared(server): Shared<Arc<Server>>) -> Json<Value> {
     Json(status)
 }
 
-/// An order without words. A body of JSON is asked for all the same: a page
-/// in a browser cannot send that type to this address without being let.
+/// An order without words: `{}`, as JSON. A page in a browser cannot send
+/// that type to this address without being let.
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Nothing {}
+
+/// `{}`, or no body at all from a client that is no page: a browser names the
+/// page's origin in every `POST`, and with an empty body could otherwise send
+/// the order from any site unasked. `curl -X POST` names none.
+struct Order;
+
+/// The most an order's body is read of.
+const ORDER_BYTES: usize = 64 << 10;
+
+impl<S: Send + Sync> FromRequest<S> for Order {
+    type Rejection = ApiError;
+
+    async fn from_request(request: HttpRequest, state: &S) -> Result<Order, ApiError> {
+        let (parts, body) = request.into_parts();
+        let bytes = axum::body::to_bytes(body, ORDER_BYTES)
+            .await
+            .map_err(|error| ApiError::invalid(format!("the body could not be read: {error}")))?;
+        if bytes.is_empty() && !parts.headers.contains_key(header::ORIGIN) {
+            return Ok(Order);
+        }
+        let request = HttpRequest::from_parts(parts, HttpBody::from(bytes));
+        let Json(Nothing {}) =
+            Json::from_request(request, state).await.map_err(|rejection| ApiError::unread(&rejection))?;
+        Ok(Order)
+    }
+}
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -130,14 +157,12 @@ fn read<T>(body: Body<T>) -> Result<T, ApiError> {
     body.map(|Json(body)| body).map_err(|rejection| ApiError::unread(&rejection))
 }
 
-async fn load(Shared(server): Shared<Arc<Server>>, body: Body<Nothing>) -> Result<Json<Value>, ApiError> {
-    read(body)?;
+async fn load(Shared(server): Shared<Arc<Server>>, _: Order) -> Result<Json<Value>, ApiError> {
     let memory = server.engine.load().await.map_err(ApiError::refused)?;
     Ok(Json(json!({"status": "loaded", "vram": memory})))
 }
 
-async fn unload(Shared(server): Shared<Arc<Server>>, body: Body<Nothing>) -> Result<Json<Value>, ApiError> {
-    read(body)?;
+async fn unload(Shared(server): Shared<Arc<Server>>, _: Order) -> Result<Json<Value>, ApiError> {
     server.engine.unload().await.map_err(ApiError::refused)?;
     Ok(Json(json!({"status": "unloaded"})))
 }

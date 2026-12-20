@@ -445,6 +445,8 @@ struct Process {
     lines: Lines<BufReader<ChildStdout>>,
     /// Strata's picture reader, where the configuration names one.
     reader: Option<Reader>,
+    /// Where the engine runs: a path in a line to it may be named from here.
+    workdir: Option<PathBuf>,
 }
 
 impl Process {
@@ -509,10 +511,15 @@ impl Process {
         if let Some(cwd) = &config.cwd {
             command.current_dir(cwd);
         }
+        // As the engine's own relative paths are read: from the server's folder.
+        let workdir = std::env::current_dir().ok().map(|here| match &config.cwd {
+            Some(cwd) => here.join(cwd),
+            None => here,
+        });
         let mut child = command.spawn().with_context(|| config.exe.display().to_string())?;
         let input = child.stdin.take().context("no standard input")?;
         let output = child.stdout.take().context("no standard output")?;
-        Ok(Process { child, input, lines: BufReader::new(output).lines(), reader })
+        Ok(Process { child, input, lines: BufReader::new(output).lines(), reader, workdir })
     }
 
     /// The engine and its reader, gone and their memory free.
@@ -585,9 +592,8 @@ impl Process {
     /// The pictures as the rows the model reads, in one file, and how many
     /// rows each one takes. The inner error is the picture's own fault.
     async fn encode(&mut self, pictures: &[Vec<u8>]) -> Result<Result<Encoded, String>> {
-        let dir = private_dir().context("no folder for the pictures")?;
-        let file = dir.path().join("rows");
-        let mut all = tokio::fs::File::create(&file).await?;
+        let (dir, told) = rows_place(&std::env::temp_dir(), self.workdir.as_deref())?;
+        let mut all = tokio::fs::File::create(dir.path().join("rows")).await?;
         let mut rows = Vec::with_capacity(pictures.len());
         // One at a time: each `ENC` then has exactly one line for an answer.
         for bytes in pictures {
@@ -604,7 +610,7 @@ impl Process {
             }
         }
         all.flush().await?;
-        Ok(Ok(Encoded { _dir: dir, file, rows }))
+        Ok(Ok(Encoded { _dir: dir, told, rows }))
     }
 
     /// A picture read by the engine itself, as Basalt's reads it: how many rows
@@ -652,7 +658,7 @@ impl Process {
                     let _ = job.events.send(Event::Failed(Failure::TooLong(why)));
                     return Ok(());
                 }
-                ids_payload(request, &ids, room, encoded.as_ref().map(|encoded| encoded.file.as_path()))?
+                ids_payload(request, &ids, room, encoded.as_ref().map(|encoded| encoded.told.as_str()))
             }
         };
         self.send(&bytes).await?;
@@ -790,23 +796,68 @@ impl Reader {
 
 struct Encoded {
     _dir: TempDir,
-    file: PathBuf,
+    /// The rows' file as `GENI` names it.
+    told: String,
     rows: Vec<usize>,
 }
 
 /// A folder nobody else on the machine reads: pictures go through it.
 fn private_dir() -> std::io::Result<TempDir> {
+    private_dir_in(&std::env::temp_dir())
+}
+
+fn private_dir_in(parent: &Path) -> std::io::Result<TempDir> {
     let mut builder = tempfile::Builder::new();
     builder.prefix("basalt-http-");
     #[cfg(unix)]
     builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
-    builder.tempdir()
+    builder.tempdir_in(parent)
+}
+
+/// The folder for a request's pictures, and how `GENI` names the rows' file
+/// in it. The engines split that line at its spaces and take no quotes: Strata
+/// ends the path at the first space, Basalt (0.8 and later) at the last. So
+/// where the temporary folder has a space in its path (a Windows user called
+/// "John Smith"), the folder is made in the engine's working directory instead
+/// and named from there, which has none.
+fn rows_place(temp: &Path, workdir: Option<&Path>) -> Result<(TempDir, String)> {
+    let dir = private_dir_in(temp).context("no folder for the pictures")?;
+    let path = utf8(&dir.path().join("rows"))?;
+    if !path.contains(char::is_whitespace) {
+        return Ok((dir, path));
+    }
+    let near = workdir.map(|workdir| {
+        let near = private_dir_in(workdir)?;
+        let name = near.path().strip_prefix(workdir).map_err(std::io::Error::other)?.join("rows");
+        Ok::<_, std::io::Error>((near, name))
+    });
+    match near {
+        Some(Ok((near, name))) => {
+            let name = utf8(&name)?;
+            if !name.contains(char::is_whitespace) {
+                return Ok((near, name));
+            }
+        }
+        Some(Err(error)) => tracing::warn!("no folder for the pictures in the engine's working directory: {error}"),
+        None => {}
+    }
+    tracing::warn!(
+        "the pictures go through \"{path}\", a path with a space in it: Basalt 0.8 and later read it whole, \
+         Strata does not"
+    );
+    Ok((dir, path))
+}
+
+/// A path as one line takes it.
+fn utf8(path: &Path) -> Result<String> {
+    let path = path.to_str().context("the folder for temporary files is not UTF-8")?;
+    ensure!(!path.contains(['\n', '\r']), "the folder for temporary files has a line break in its name");
+    Ok(path.to_owned())
 }
 
 /// A path as `ENC` takes it: in quotes when a space would end it.
 fn quoted(path: &Path) -> Result<String> {
-    let path = path.to_str().context("the folder for temporary files is not UTF-8")?;
-    ensure!(!path.contains(['\n', '\r']), "the folder for temporary files has a line break in its name");
+    let path = utf8(path)?;
     if path.contains([' ', '\t', '"']) {
         return Ok(format!("\"{}\"", path.replace('\\', "\\\\").replace('"', "\\\"")));
     }
@@ -890,17 +941,18 @@ fn text_payload(request: &Request, prompt: &Prompt) -> Vec<u8> {
 }
 
 /// `GEN <max_new>[ key=value…] <id,id,…>`, or `GENI` with the file of the
-/// pictures' rows before the ids. Neither has `clip`: the cap is cut here.
-fn ids_payload(request: &Request, ids: &[u32], room: u64, rows: Option<&Path>) -> Result<Vec<u8>> {
+/// pictures' rows before the ids, as `rows_place` names it. Neither has
+/// `clip`: the cap is cut here.
+fn ids_payload(request: &Request, ids: &[u32], room: u64, rows: Option<&str>) -> Vec<u8> {
     let mut line = format!("GEN {}{}", request.max_new.min(room), keys(request));
     if let Some(rows) = rows {
         line.insert(3, 'I');
         line.push(' ');
-        line.push_str(rows.to_str().context("the folder for temporary files is not UTF-8")?);
+        line.push_str(rows);
     }
     let ids: Vec<String> = ids.iter().map(u32::to_string).collect();
     line.push_str(&format!(" {}\n", ids.join(",")));
-    Ok(line.into_bytes())
+    line.into_bytes()
 }
 
 /// The sampling and the grammar, each key with a space before it.
@@ -977,9 +1029,40 @@ mod tests {
             sampling: Sampling { seed: Some(4), ..Sampling::default() },
             grammar: None,
         };
-        let line = |max_new, rows| String::from_utf8(ids_payload(&request(max_new), &[1, 2], 50, rows).unwrap());
-        assert_eq!(line(7, None).unwrap(), "GEN 7 seed=5 1,2\n");
-        assert_eq!(line(70, Some(Path::new("/tmp/rows"))).unwrap(), "GENI 50 seed=5 /tmp/rows 1,2\n");
+        let line = |max_new, rows| String::from_utf8(ids_payload(&request(max_new), &[1, 2], 50, rows)).unwrap();
+        assert_eq!(line(7, None), "GEN 7 seed=5 1,2\n");
+        assert_eq!(line(70, Some("/tmp/rows")), "GENI 50 seed=5 /tmp/rows 1,2\n");
+        assert_eq!(line(70, Some("basalt-http-x/rows")), "GENI 50 seed=5 basalt-http-x/rows 1,2\n");
+    }
+
+    /// A Windows user called "John Smith": the engines would cut the path.
+    #[test]
+    fn a_rows_path_with_a_space_is_named_from_the_engines_folder() {
+        let base = tempfile::tempdir().unwrap();
+        let (plain, spaced, work) =
+            (base.path().join("plain"), base.path().join("John Smith"), base.path().join("w x"));
+        for dir in [&plain, &spaced, &work] {
+            std::fs::create_dir(dir).unwrap();
+        }
+
+        let (dir, told) = rows_place(&plain, Some(&work)).unwrap();
+        assert_eq!(Path::new(&told), dir.path().join("rows"));
+        assert!(dir.path().starts_with(&plain));
+
+        let (dir, told) = rows_place(&spaced, Some(&work)).unwrap();
+        assert!(Path::new(&told).is_relative() && !told.contains(' ') && told.ends_with("rows"), "{told}");
+        assert!(dir.path().starts_with(&work) && dir.path().is_dir());
+        assert_eq!(work.join(&told), dir.path().join("rows"));
+        let gone = dir.path().to_owned();
+        drop(dir);
+        assert!(!gone.exists());
+
+        // No folder can be made there: the path as it is, which Basalt reads.
+        for workdir in [Some(base.path().join("missing")), None] {
+            let (dir, told) = rows_place(&spaced, workdir.as_deref()).unwrap();
+            assert_eq!(Path::new(&told), dir.path().join("rows"));
+            assert!(told.contains("John Smith"));
+        }
     }
 
     #[test]

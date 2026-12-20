@@ -133,6 +133,10 @@ it. Each order is answered when it is done, so the memory is free by then.
 | `POST /v1/unload` `{}` | end the engine |
 | `POST /v1/load` `{}` | load the model |
 
+`{}` goes as JSON (`Content-Type: application/json`). `curl -X POST` with no
+body is taken too, but not from a page in a browser, which names its origin:
+so no site can unload the model unasked.
+
 * An order waits for the request at work and goes before those that wait. An
   unload sends these away with 503, so that they do not load the model again.
 * A request to an unloaded model loads it and waits; those that come while it
@@ -182,6 +186,12 @@ for that, `strata-vision`: a run configuration that names it under `reader`
 (`exe`, `mmproj`, `gpu`, `max_tokens`, `env`, `ready_s`) has it started before
 the engine, asked between two answers, never during one, and ended with the
 engine. strata-http's README shows one.
+
+A picture's rows go to the engine in a file that `GENI` names. Neither engine
+takes quotes in that line: Strata ends the path at its first space, Basalt (0.8
+and later) at its last. Where the temporary folder has a space in its path (a
+Windows user called "John Smith"), the file is made in a folder of the engine's
+working directory (`cwd`) instead and named from there.
 
 `tests/fixtures/qwen4.json` is the work of Qwen's own encoder, and
 `src/chat.rs` is held to it byte for byte (`scripts/chat-fixtures.py`);
