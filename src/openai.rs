@@ -15,8 +15,7 @@ use serde_json::{json, Value};
 
 use crate::chat::{self, Message, Part, Prompt, Role, PICTURE_PAD};
 use crate::engine::{Done, Failure, Input, Request, Sampling};
-use crate::model::SamplingDefaults;
-use crate::tokenizer::Tokenizer;
+use crate::model::Model;
 
 #[derive(Debug, Deserialize)]
 pub struct ChatRequest {
@@ -86,15 +85,6 @@ enum Stop {
     Many(Vec<String>),
 }
 
-/// What the model and the engine as it was started can do.
-pub struct Abilities {
-    pub sampling: SamplingDefaults,
-    /// An answer can be held to a JSON schema.
-    pub grammar: bool,
-    /// There where the engine reads pictures: a prompt with one goes as ids.
-    pub tokenizer: Option<Tokenizer>,
-}
-
 /// A request checked: what the engine is asked, and what is the server's to do.
 pub struct Asked {
     pub request: Request,
@@ -105,8 +95,8 @@ pub struct Asked {
 impl ChatRequest {
     /// # Errors
     /// A field out of range, or one this server does not serve.
-    pub fn check(self, can: &Abilities) -> Result<Asked, ApiError> {
-        let defaults = can.sampling;
+    pub fn check(self, model: &Model, grammar_on: bool) -> Result<Asked, ApiError> {
+        let defaults = model.sampling;
         let refuse = |field: &'static str, why: &str| Err(ApiError::field(field, why));
         if self.tools.is_some_and(|tools| !tools.is_empty()) {
             return refuse("tools", "tools are not served here");
@@ -156,7 +146,7 @@ impl ChatRequest {
             return refuse("stop", "an empty stop sequence");
         }
         let grammar = grammar(self.response_format.as_ref())?;
-        if grammar.is_some() && !can.grammar {
+        if grammar.is_some() && !grammar_on {
             return refuse("response_format", "the engine was started without `--grammar on`");
         }
         if self.messages.is_empty() {
@@ -166,19 +156,20 @@ impl ChatRequest {
         let messages =
             self.messages.into_iter().map(|message| message.read(&mut pictures)).collect::<Result<Vec<_>, _>>()?;
         Ok(Asked {
-            request: Request { input: input(chat::qwen4(&messages), pictures, can)?, max_new, sampling, grammar },
+            request: Request { input: input(chat::qwen4(&messages), pictures, model)?, max_new, sampling, grammar },
             stop,
             include_usage: self.stream_options.and_then(|options| options.include_usage).unwrap_or(false),
         })
     }
 }
 
-fn input(prompt: Prompt, pictures: Vec<Vec<u8>>, can: &Abilities) -> Result<Input, ApiError> {
-    if pictures.is_empty() {
-        return Ok(Input::Text(prompt));
+fn input(prompt: Prompt, pictures: Vec<Vec<u8>>, model: &Model) -> Result<Input, ApiError> {
+    if !pictures.is_empty() && !model.vision {
+        return Err(ApiError::field("messages", "the engine as it was started reads no pictures"));
     }
-    let Some(tokenizer) = &can.tokenizer else {
-        return Err(ApiError::field("messages", "the engine was started without `--vision`: it reads no pictures"));
+    let tokenizer = match &model.tokenizer {
+        Some(tokenizer) if !pictures.is_empty() || !model.text => tokenizer,
+        _ => return Ok(Input::Text(prompt)),
     };
     let pad = tokenizer.marker(PICTURE_PAD);
     let ids = tokenizer.encode(&prompt);
@@ -365,11 +356,13 @@ impl IntoResponse for ApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::{Files, SamplingDefaults};
 
     fn check(body: Value) -> Result<Asked, ApiError> {
         let sampling = SamplingDefaults { temperature: Some(0.7), top_p: Some(0.8), top_k: Some(20), min_p: None };
-        let can = Abilities { sampling, grammar: true, tokenizer: None };
-        serde_json::from_value::<ChatRequest>(body).unwrap().check(&can)
+        let files = Files { vocab: b"{}".into(), types: b"[]".into(), merges: Vec::new(), summary: Vec::new() };
+        let model = Model::new(&files, sampling, true, false).unwrap();
+        serde_json::from_value::<ChatRequest>(body).unwrap().check(&model, true)
     }
 
     fn with(field: &str, value: Value) -> Value {

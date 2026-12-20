@@ -18,6 +18,9 @@ pub struct RunConfig {
     #[serde(default = "ready_default")]
     engine_ready_s: u64,
     pub model_name: Option<String>,
+    /// The folder of the tokenizer's files, for an engine whose model is not
+    /// one file. Basalt's holds its own.
+    pub tokenizer: Option<PathBuf>,
 }
 
 fn ready_default() -> u64 {
@@ -25,6 +28,8 @@ fn ready_default() -> u64 {
 }
 
 impl RunConfig {
+    /// # Errors
+    /// Not a run configuration, or one whose program is not there.
     pub fn load(path: &Path) -> Result<RunConfig> {
         let text = std::fs::read_to_string(path).with_context(|| path.display().to_string())?;
         let config: RunConfig =
@@ -37,12 +42,16 @@ impl RunConfig {
         Duration::from_secs(self.engine_ready_s)
     }
 
+    /// # Errors
+    /// The arguments name no model.
     pub fn model_file(&self) -> Result<PathBuf> {
         let path = PathBuf::from(self.flag("--model").context("the engine's args name no --model")?);
-        Ok(match &self.cwd {
-            Some(cwd) => cwd.join(path),
-            None => path,
-        })
+        Ok(self.path(&path))
+    }
+
+    /// A path of the configuration as the engine would find it.
+    pub fn path(&self, path: &Path) -> PathBuf {
+        self.cwd.as_ref().map_or_else(|| path.to_owned(), |cwd| cwd.join(path))
     }
 
     /// Whether the engine holds an answer to a JSON schema. One started
@@ -84,6 +93,7 @@ mod tests {
             env: BTreeMap::new(),
             engine_ready_s: 1,
             model_name: None,
+            tokenizer: None,
         };
         assert!(config(&["--grammar", "on"]).grammar());
         assert!(config(&["--grammar=on"]).grammar());

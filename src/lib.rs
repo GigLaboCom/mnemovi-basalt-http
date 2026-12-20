@@ -1,0 +1,116 @@
+//! An OpenAI-compatible HTTP server over an engine that speaks Basalt's line
+//! protocol: `basalt --serve`, and `strata --serve`, which Basalt grew from.
+//! The program here is Basalt's; `strata-http` is the same server over the
+//! other engine, with its own way to read a model.
+
+mod chat;
+mod config;
+mod engine;
+mod model;
+mod openai;
+pub mod pack;
+mod server;
+mod stop;
+mod tokenizer;
+
+use std::net::SocketAddr;
+use std::sync::atomic::AtomicU64;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{ensure, Context, Result};
+use tokio::net::TcpListener;
+use tokio_util::sync::CancellationToken;
+
+pub use config::RunConfig;
+pub use model::{Files, Model, SamplingDefaults};
+
+pub struct Options {
+    /// Where to listen. Any address but loopback needs a key.
+    pub bind: SocketAddr,
+    pub api_key: Option<String>,
+    /// How many requests may wait.
+    pub queue: usize,
+    /// How long one may wait.
+    pub queue_wait: Duration,
+    /// Start without the model.
+    pub unloaded: bool,
+}
+
+/// The log, on standard error; `RUST_LOG` sets it.
+pub fn log() {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .with_target(false)
+        .with_writer(std::io::stderr)
+        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
+        .init();
+}
+
+/// Serve until SIGTERM or Ctrl+C. `program` is what the server goes by.
+///
+/// # Errors
+/// An address that cannot be listened on, or an engine that does not start
+/// with the server.
+pub async fn serve(program: &'static str, config: RunConfig, model: Model, options: Options) -> Result<()> {
+    ensure!(
+        options.bind.ip().is_loopback() || options.api_key.is_some(),
+        "{} is reachable from outside this machine: set {}_API_KEY",
+        options.bind,
+        program.to_uppercase().replace('-', "_")
+    );
+    // Bound before the engine loads: a port already taken is told at once,
+    // and /health answers "loading" in the meantime.
+    let listener = TcpListener::bind(options.bind).await.with_context(|| options.bind.to_string())?;
+    let address = listener.local_addr()?;
+    let shutdown = CancellationToken::new();
+    let name = config.model_name.clone().unwrap_or_else(|| program.to_owned());
+    let grammar = config.grammar();
+    tracing::info!(tokens = model.vocabulary.len(), sampling = ?model.sampling, vision = model.vision, grammar, "the model is {name}");
+    let (engine, handle) = engine::Engine::new(config, model.text, options.queue, shutdown.clone());
+    let router = server::router(Arc::new(server::Server {
+        program,
+        engine: handle,
+        model,
+        grammar,
+        name,
+        api_key: options.api_key,
+        queue_wait: options.queue_wait,
+        requests: AtomicU64::new(0),
+    }));
+
+    let signalled = shutdown.clone();
+    tokio::spawn(async move {
+        signal().await;
+        tracing::info!("stopping");
+        signalled.cancel();
+    });
+    let engine = tokio::spawn({
+        let shutdown = shutdown.clone();
+        async move {
+            let ended = engine.run(!options.unloaded).await;
+            // Without an engine there is nothing to serve.
+            shutdown.cancel();
+            ended
+        }
+    });
+    tracing::info!("listening on http://{address}");
+    axum::serve(listener, router).with_graceful_shutdown(shutdown.cancelled_owned()).await?;
+    engine.await?
+}
+
+/// SIGTERM or Ctrl+C, whichever comes.
+async fn signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        if let Ok(mut terminate) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = terminate.recv() => {}
+                _ = tokio::signal::ctrl_c() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
+}

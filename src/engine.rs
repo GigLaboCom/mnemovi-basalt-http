@@ -1,6 +1,6 @@
 //! The engine process and the one task that speaks to it.
 //!
-//! `basalt --serve` runs one request at a time over its standard input and
+//! `basalt --serve` (and `strata --serve`) runs one request at a time over its standard input and
 //! output, so one task owns the process and takes jobs from a bounded queue.
 //! A job whose client has gone is skipped, or stopped with `STOP` when it is
 //! the one running; an engine that dies is started again. Between two jobs the
@@ -184,6 +184,8 @@ impl Handle {
 
 pub struct Engine {
     config: Arc<RunConfig>,
+    /// Prompts come to it as text, so it must take them so.
+    text: bool,
     jobs: mpsc::Receiver<Job>,
     orders: mpsc::UnboundedReceiver<Order>,
     state: watch::Sender<State>,
@@ -219,12 +221,13 @@ enum End {
 }
 
 impl Engine {
-    pub fn new(config: RunConfig, queue: usize, shutdown: CancellationToken) -> (Engine, Handle) {
+    pub fn new(config: RunConfig, text: bool, queue: usize, shutdown: CancellationToken) -> (Engine, Handle) {
         let (jobs, job_receiver) = mpsc::channel(queue);
         let (orders, order_receiver) = mpsc::unbounded_channel();
         let (state, watched) = watch::channel(State::Loading);
         let engine = Engine {
             config: Arc::new(config),
+            text,
             jobs: job_receiver,
             orders: order_receiver,
             state,
@@ -338,7 +341,7 @@ impl Engine {
     /// A process up to its `READY`, heeding the orders that come meanwhile.
     async fn start(&mut self, delay: Duration) -> Start {
         let cancel = self.shutdown.child_token();
-        let starting = Process::start(self.config.clone(), delay, cancel.clone());
+        let starting = Process::start(self.config.clone(), self.text, delay, cancel.clone());
         tokio::pin!(starting);
         let mut unload = None;
         let started = loop {
@@ -445,6 +448,7 @@ impl Process {
     /// `None`: cancelled, and the process gone.
     async fn start(
         config: Arc<RunConfig>,
+        text: bool,
         delay: Duration,
         cancel: CancellationToken,
     ) -> Result<Option<(Process, u64)>> {
@@ -455,7 +459,7 @@ impl Process {
         let mut process = Process::spawn(&config)?;
         let ready = tokio::select! {
             () = cancel.cancelled() => None,
-            ready = timeout(config.ready_within(), process.ready()) => Some(ready),
+            ready = timeout(config.ready_within(), process.ready(text)) => Some(ready),
         };
         let Some(ready) = ready else {
             // Waited for: only then is its memory free.
@@ -484,7 +488,7 @@ impl Process {
         Ok(Process { child, input, lines: BufReader::new(output).lines() })
     }
 
-    async fn ready(&mut self) -> Result<u64> {
+    async fn ready(&mut self, text: bool) -> Result<u64> {
         let mut takes_text = false;
         while let Some(line) = self.lines.next_line().await? {
             let mut words = line.split_ascii_whitespace();
@@ -492,7 +496,10 @@ impl Process {
                 Some("INFO") => takes_text |= words.any(|word| word == "text_prompt=1"),
                 Some("READY") => {
                     let context = words.next().and_then(|n| n.parse().ok()).context("READY names no context")?;
-                    ensure!(takes_text, "this engine does not take a prompt as text (Basalt 0.4.1 and later do)");
+                    ensure!(
+                        takes_text || !text,
+                        "this engine does not take a prompt as text (Basalt 0.4.1 and later do)"
+                    );
                     ensure!(words.any(|word| word == "stop"), "this engine cannot stop a running request");
                     return Ok(context);
                 }
@@ -936,7 +943,7 @@ mod tests {
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
             let config = serde_json::from_value(json!({"exe": script})).unwrap();
             let shutdown = CancellationToken::new();
-            let (engine, mut handle) = Engine::new(config, 4, shutdown.clone());
+            let (engine, mut handle) = Engine::new(config, true, 4, shutdown.clone());
             let engine = tokio::spawn(engine.run(true));
             handle.state.wait_for(|state| *state != State::Loading).await.unwrap();
             Scripted { script, shutdown, engine, handle }

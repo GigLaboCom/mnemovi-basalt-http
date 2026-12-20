@@ -118,7 +118,7 @@ fn command(dir: &Path, options: &[&str], engine_env: &[(&str, &str)]) -> Command
         .args(options)
         .env_remove("BASALT_HTTP_API_KEY")
         .env("BASALT_HTTP_BIND", "127.0.0.1:0")
-        .env("RUST_LOG", "basalt_http=info")
+        .env("RUST_LOG", "info")
         .env("NO_COLOR", "1")
         .stderr(Stdio::piped());
     command

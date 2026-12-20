@@ -20,8 +20,8 @@ use serde_json::{json, Value};
 use tokio::time::timeout;
 
 use crate::engine::{Done, Event, Failure, Finish, Handle, Running, State};
-use crate::model::{Detokenizer, Vocabulary};
-use crate::openai::{usage, Abilities, ApiError, ChatRequest};
+use crate::model::{Detokenizer, Model};
+use crate::openai::{usage, ApiError, ChatRequest};
 use crate::stop::StopWatch;
 
 /// When a client is told to come back while the engine loads or is busy.
@@ -30,10 +30,13 @@ const RETRY_AFTER_S: u64 = 10;
 const BODY_BYTES: usize = 64 << 20;
 
 pub struct Server {
+    pub program: &'static str,
     pub engine: Handle,
-    pub vocabulary: Vocabulary,
-    pub can: Abilities,
-    pub model: String,
+    pub model: Model,
+    /// An answer can be held to a JSON schema.
+    pub grammar: bool,
+    /// What the model is called in an answer.
+    pub name: String,
     pub api_key: Option<String>,
     /// How long a request may wait for the ones before it.
     pub queue_wait: Duration,
@@ -80,9 +83,9 @@ async fn health(Shared(server): Shared<Arc<Server>>) -> Response {
     let state = server.engine.state.borrow().clone();
     let status = match state {
         State::Ready { context, .. } => {
-            return Json(json!({"status": "ok", "model": server.model, "context": context})).into_response()
+            return Json(json!({"status": "ok", "model": server.name, "context": context})).into_response()
         }
-        State::Unloaded { .. } => return Json(json!({"status": "unloaded", "model": server.model})).into_response(),
+        State::Unloaded { .. } => return Json(json!({"status": "unloaded", "model": server.name})).into_response(),
         State::Loading => "loading",
         State::Unloading => "unloading",
     };
@@ -91,7 +94,7 @@ async fn health(Shared(server): Shared<Arc<Server>>) -> Response {
 
 async fn status(Shared(server): Shared<Arc<Server>>) -> Json<Value> {
     let state = server.engine.state.borrow().clone();
-    let mut status = json!({"model": server.model, "vision": server.can.tokenizer.is_some()});
+    let mut status = json!({"model": server.name, "vision": server.model.vision});
     match state {
         State::Ready { context, memory } => {
             status["status"] = json!("loaded");
@@ -151,14 +154,14 @@ async fn vram(Shared(server): Shared<Arc<Server>>, body: Body<Reserve>) -> Resul
 async fn models(Shared(server): Shared<Arc<Server>>) -> Json<Value> {
     Json(json!({
         "object": "list",
-        "data": [{"id": server.model, "object": "model", "created": 0, "owned_by": "basalt"}],
+        "data": [{"id": server.name, "object": "model", "created": 0, "owned_by": server.program}],
     }))
 }
 
 async fn chat(Shared(server): Shared<Arc<Server>>, body: Body<ChatRequest>) -> Result<Response, ApiError> {
     let body = read(body)?;
     let stream = body.stream.unwrap_or(false);
-    let asked = body.check(&server.can)?;
+    let asked = body.check(&server.model, server.grammar)?;
     // A model that is not there is loaded for the request that asks for it.
     let absent = match &*server.engine.state.borrow() {
         State::Loading => Some("the model is loading"),
@@ -194,7 +197,7 @@ async fn chat(Shared(server): Shared<Arc<Server>>, body: Body<ChatRequest>) -> R
     let head = Head {
         id: format!("chatcmpl-{}-{number}", std::process::id()),
         created: SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |now| now.as_secs()),
-        model: server.model.clone(),
+        model: server.name.clone(),
     };
     if stream {
         Ok(streamed(reply, head, asked.include_usage))
@@ -305,7 +308,7 @@ impl Reply {
                 Some(Event::Accepted) => continue,
                 Some(Event::Token(_)) if self.met => continue,
                 Some(Event::Token(id)) => {
-                    let text = self.text.push(self.server.vocabulary.bytes(id));
+                    let text = self.text.push(self.server.model.vocabulary.bytes(id));
                     self.watched(&text)
                 }
                 Some(Event::Done(done)) => {

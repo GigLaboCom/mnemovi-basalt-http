@@ -54,7 +54,7 @@ Basalt 0.10.0, RTX 5070 Ti 16 GB).
 | `--queue-wait` | `BASALT_HTTP_QUEUE_WAIT` | 120 | seconds one may wait |
 | `--unloaded` | `BASALT_HTTP_UNLOADED` | off | start without the model |
 
-`RUST_LOG=basalt_http=debug` sets the log. A request is logged by its sizes and
+`RUST_LOG` sets the log (`info`). A request is logged by its sizes and
 times, never by its text.
 
 ## What it answers
@@ -132,10 +132,12 @@ A picture 1280 wide and an answer of 70 to 190 tokens took 0.9 to 1.7 s.
 
 | file | |
 |---|---|
+| `src/lib.rs` | the server, for this program and for [strata-http](https://github.com/GigLaboCom/mnemovi-strata-http) |
 | `src/engine.rs` | the process, the queue, the line protocol |
 | `src/chat.rs` | a dialogue as Qwen4's prompt |
 | `src/tokenizer.rs` | text to token ids, for a prompt with a picture |
-| `src/model.rs` | the `.basalt` file: token bytes, chat protocol, sampling defaults |
+| `src/model.rs` | token ids to text, sampling defaults |
+| `src/pack.rs` | the `.basalt` file |
 | `src/openai.rs` | the request checked, errors in OpenAI's shape |
 | `src/server.rs` | the routes, the answer whole and streamed |
 | `src/stop.rs` | stop sequences |
