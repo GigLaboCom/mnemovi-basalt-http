@@ -12,12 +12,12 @@ client ──HTTP──▶ basalt-http ──stdin/stdout──▶ basalt --serv
 
 ## Get it
 
-| | |
-|---|---|
-| Linux, x86-64 | [basalt-http-linux-x64.tar.gz](https://github.com/GigLaboCom/mnemovi-basalt-http/releases/latest/download/basalt-http-linux-x64.tar.gz) |
-| Linux, ARM64 | [basalt-http-linux-arm64.tar.gz](https://github.com/GigLaboCom/mnemovi-basalt-http/releases/latest/download/basalt-http-linux-arm64.tar.gz) |
-| Windows, x86-64 | [basalt-http-windows-x64.zip](https://github.com/GigLaboCom/mnemovi-basalt-http/releases/latest/download/basalt-http-windows-x64.zip) |
-| Windows, ARM64 | [basalt-http-windows-arm64.zip](https://github.com/GigLaboCom/mnemovi-basalt-http/releases/latest/download/basalt-http-windows-arm64.zip) |
+|                 |                                                                                                                                             |
+| --------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| Linux, x86-64   | [basalt-http-linux-x64.tar.gz](https://github.com/GigLaboCom/mnemovi-basalt-http/releases/latest/download/basalt-http-linux-x64.tar.gz)     |
+| Linux, ARM64    | [basalt-http-linux-arm64.tar.gz](https://github.com/GigLaboCom/mnemovi-basalt-http/releases/latest/download/basalt-http-linux-arm64.tar.gz) |
+| Windows, x86-64 | [basalt-http-windows-x64.zip](https://github.com/GigLaboCom/mnemovi-basalt-http/releases/latest/download/basalt-http-windows-x64.zip)       |
+| Windows, ARM64  | [basalt-http-windows-arm64.zip](https://github.com/GigLaboCom/mnemovi-basalt-http/releases/latest/download/basalt-http-windows-arm64.zip)   |
 
 One program, nothing to install beside it. The engine comes from
 [Basalt's releases](https://github.com/jesdga95/basalt/releases), and the model
@@ -51,11 +51,20 @@ The configuration is a Basalt run configuration:
 ```json
 {
   "exe": "/opt/basalt/bin/basalt",
-  "args": ["--model", "/models/Qwen4-35B-A3B-NVFP4.basalt",
-           "--kv", "int8", "--max-context", "32768",
-           "--grammar", "on", "--vision", "--vram-elastic"],
+  "args": [
+    "--model",
+    "/models/Qwen4-35B-A3B-NVFP4.basalt",
+    "--kv",
+    "int8",
+    "--max-context",
+    "32768",
+    "--grammar",
+    "on",
+    "--vision",
+    "--vram-elastic"
+  ],
   "cwd": "/opt/basalt",
-  "env": {"LD_LIBRARY_PATH": "/opt/cuda-13.2/lib"},
+  "env": { "LD_LIBRARY_PATH": "/opt/cuda-13.2/lib" },
   "engine_ready_s": 900,
   "model_name": "Qwen4-35B-A3B"
 }
@@ -64,9 +73,9 @@ The configuration is a Basalt run configuration:
 Three of the engine's switches open something here, and without them a request
 that needs it is refused:
 
-* `--grammar on`: an answer held to a JSON schema (`response_format`);
-* `--vision`: pictures in a message;
-* `--vram-elastic`: `POST /v1/vram`.
+- `--grammar on`: an answer held to a JSON schema (`response_format`);
+- `--vision`: pictures in a message;
+- `--vram-elastic`: `POST /v1/vram`.
 
 Where a model's experts are split between the card and the processor, the same
 request does not give the same answer twice, at temperature 0 or with a `seed`
@@ -74,17 +83,17 @@ either: which expert runs where changes the last bits, and the engine moves
 them as it works. `--reproducible` does not change that (measured 2026-12-20,
 Basalt 0.10.0, RTX 5070 Ti 16 GB).
 
-| option | environment | default | |
-|---|---|---|---|
-| `--config` | `BASALT_HTTP_CONFIG` | | the run configuration |
-| `--bind` | `BASALT_HTTP_BIND` | `127.0.0.1:8089` | any address but loopback needs a key or `--access` |
-| | `BASALT_HTTP_API_KEY` | none | asked for as `Authorization: Bearer …`; an admin |
-| `--access` | `BASALT_HTTP_ACCESS` | none | who may use it: see [In a company network](#in-a-company-network) |
-| `--allow` | `BASALT_HTTP_ALLOW` | all | the only addresses requests are taken from, comma-separated; loopback always |
-| `--queue` | `BASALT_HTTP_QUEUE` | 16 | requests that may wait |
-| `--queue-wait` | `BASALT_HTTP_QUEUE_WAIT` | 120 | seconds one may wait |
-| `--unloaded` | `BASALT_HTTP_UNLOADED` | off | start without the model |
-| `--until-stdin-closes` | | off | stop when standard input closes, for a program that starts this one |
+| option                 | environment              | default          |                                                                              |
+| ---------------------- | ------------------------ | ---------------- | ---------------------------------------------------------------------------- |
+| `--config`             | `BASALT_HTTP_CONFIG`     |                  | the run configuration                                                        |
+| `--bind`               | `BASALT_HTTP_BIND`       | `127.0.0.1:8089` | any address but loopback needs a key or `--access`                           |
+|                        | `BASALT_HTTP_API_KEY`    | none             | asked for as `Authorization: Bearer …`; an admin                             |
+| `--access`             | `BASALT_HTTP_ACCESS`     | none             | who may use it: see [In a company network](#in-a-company-network)            |
+| `--allow`              | `BASALT_HTTP_ALLOW`      | all              | the only addresses requests are taken from, comma-separated; loopback always |
+| `--queue`              | `BASALT_HTTP_QUEUE`      | 16               | requests that may wait                                                       |
+| `--queue-wait`         | `BASALT_HTTP_QUEUE_WAIT` | 120              | seconds one may wait                                                         |
+| `--unloaded`           | `BASALT_HTTP_UNLOADED`   | off              | start without the model                                                      |
+| `--until-stdin-closes` |                          | off              | stop when standard input closes, for a program that starts this one          |
 
 `RUST_LOG` sets the log (`info`). A request is logged by its sizes and
 times, never by its text.
@@ -135,10 +144,10 @@ front (`reverse_proxy 127.0.0.1:8089`, with `--bind 127.0.0.1:8089`).
 
 ## What it answers
 
-* `GET /health`: 200 when a request would be taken, 503 while the model loads
+- `GET /health`: 200 when a request would be taken, 503 while the model loads
   or unloads.
-* `GET /v1/models`: the one model. The name in a request is not checked.
-* `POST /v1/chat/completions`: whole, or streamed with `"stream": true`.
+- `GET /v1/models`: the one model. The name in a request is not checked.
+- `POST /v1/chat/completions`: whole, or streamed with `"stream": true`.
 
 Taken: `messages` (system, developer, user, assistant), `max_tokens`,
 `max_completion_tokens`, `temperature`, `top_p`, `top_k`, `min_p`,
@@ -156,12 +165,12 @@ folder only this user can open.
 Refused with 400, by name: tools, `n` above 1, `logprobs`, `logit_bias`,
 thinking switched on.
 
-| status | when |
-|---|---|
-| 400 | the request's own fault; `context_length_exceeded` when the prompt does not fit |
-| 401 | a wrong or missing key |
-| 409 | the engine will not lend the memory, and why |
-| 502 | the engine failed during the request; it is started again |
+| status              | when                                                                              |
+| ------------------- | --------------------------------------------------------------------------------- |
+| 400                 | the request's own fault; `context_length_exceeded` when the prompt does not fit   |
+| 401                 | a wrong or missing key                                                            |
+| 409                 | the engine will not lend the memory, and why                                      |
+| 502                 | the engine failed during the request; it is started again                         |
 | 503 + `Retry-After` | the model is loading or was unloaded, the queue is full, or the wait was too long |
 
 The engine runs one request at a time. A client that disconnects stops its own
@@ -172,12 +181,12 @@ answer, so the next one starts at once.
 A program that needs the card for a while asks for a part of it, or for all of
 it. Each order is answered when it is done, so the memory is free by then.
 
-| | |
-|---|---|
-| `GET /v1/status` | `loaded`, `loading`, `unloading` or `unloaded`; the context; the engine's memory figures after the last order |
-| `POST /v1/vram` `{"reserve_mib": 3500}` | keep that much of the card free; `null` gives back what was lent |
-| `POST /v1/unload` `{}` | end the engine |
-| `POST /v1/load` `{}` | load the model |
+|                                         |                                                                                                               |
+| --------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| `GET /v1/status`                        | `loaded`, `loading`, `unloading` or `unloaded`; the context; the engine's memory figures after the last order |
+| `POST /v1/vram` `{"reserve_mib": 3500}` | keep that much of the card free; `null` gives back what was lent                                              |
+| `POST /v1/unload` `{}`                  | end the engine                                                                                                |
+| `POST /v1/load` `{}`                    | load the model                                                                                                |
 
 `/v1/status` also names the computer the server runs on, so that an app tells
 "this computer" from another one whatever address it reached the server by:
@@ -186,58 +195,58 @@ it. Each order is answered when it is done, so the memory is free by then.
 "machine": {"id": "3cc49d34…", "name": "office-pc", "addresses": ["192.168.1.10", "fe80::1"]}
 ```
 
-* `id`: lowercase hex of SHA-256 over `mnemovi-companion-machine:` and the
+- `id`: lowercase hex of SHA-256 over `mnemovi-companion-machine:` and the
   system's machine id, trimmed and in lowercase (Linux `/etc/machine-id`, macOS
   `IOPlatformUUID`, Windows `MachineGuid`). The id itself is never sent; where it
   cannot be read, `id` is left out. For the id `ABC-def\n` it is
   `3cc49d34e5e5ec1f77e299250cfbbf27821f51adb4e26bc36fe08682834f50c9`.
-* `name`: the host name. `addresses`: its addresses but loopback, IPv4 first,
+- `name`: the host name. `addresses`: its addresses but loopback, IPv4 first,
   read anew on each call.
-* Like every route but `/health`, it is answered only with the key, where one is
+- Like every route but `/health`, it is answered only with the key, where one is
   asked for.
 
 `{}` goes as JSON (`Content-Type: application/json`). `curl -X POST` with no
 body is taken too, but not from a page in a browser, which names its origin:
 so no site can unload the model unasked.
 
-* An order waits for the request at work and goes before those that wait. An
+- An order waits for the request at work and goes before those that wait. An
   unload sends these away with 503, so that they do not load the model again.
-* A request to an unloaded model loads it and waits; those that come while it
+- A request to an unloaded model loads it and waits; those that come while it
   loads are told 503.
-* What the engine gives up of the card it keeps in RAM, and it refuses (409)
+- What the engine gives up of the card it keeps in RAM, and it refuses (409)
   where there is too little. It works on as before.
-* A figure given while no model is loaded is kept for the next load, and what
+- A figure given while no model is loaded is kept for the next load, and what
   is lent stays lent when the engine dies and is started again.
-* The body must be sent as `application/json`, so that a page in a browser
+- The body must be sent as `application/json`, so that a page in a browser
   cannot give these orders.
 
 Measured on an RTX 5070 Ti 16 GB with 32 GB of RAM, Basalt 0.10.0,
 Qwen4-35B-A3B NVFP4, a context of 32768 (2026-12-20, one run):
 
-| | time | card in use |
-|---|---|---|
-| load | 58 s | 15.2 GB |
-| `reserve_mib` 2500 | 1.2 s | 13.7 GB |
-| `reserve_mib` 3500 | 0.9 s | 12.6 GB |
-| `reserve_mib` 12000, with 9.5 GB of RAM free | 2.5 s | 6.0 GB |
-| `null` after that | 3.0 s | 15.2 GB |
-| unload, with no request at work | 2.3 s | 1.0 GB, other programs' |
+|                                              | time  | card in use             |
+| -------------------------------------------- | ----- | ----------------------- |
+| load                                         | 58 s  | 15.2 GB                 |
+| `reserve_mib` 2500                           | 1.2 s | 13.7 GB                 |
+| `reserve_mib` 3500                           | 0.9 s | 12.6 GB                 |
+| `reserve_mib` 12000, with 9.5 GB of RAM free | 2.5 s | 6.0 GB                  |
+| `null` after that                            | 3.0 s | 15.2 GB                 |
+| unload, with no request at work              | 2.3 s | 1.0 GB, other programs' |
 
 A picture 1280 wide and an answer of 70 to 190 tokens took 0.9 to 1.7 s.
 
 ## How it is made
 
-| file | |
-|---|---|
-| `src/lib.rs` | the server, for this program and for [strata-http](https://github.com/GigLaboCom/mnemovi-strata-http) |
-| `src/engine.rs` | the process, the queue, the line protocol |
-| `src/chat.rs` | a dialogue as Qwen4's prompt |
-| `src/tokenizer.rs` | text to token ids, for a prompt with a picture |
-| `src/model.rs` | token ids to text, sampling defaults |
-| `src/pack.rs` | the `.basalt` file |
-| `src/openai.rs` | the request checked, errors in OpenAI's shape |
-| `src/server.rs` | the routes, the answer whole and streamed |
-| `src/stop.rs` | stop sequences |
+| file               |                                                                                                       |
+| ------------------ | ----------------------------------------------------------------------------------------------------- |
+| `src/lib.rs`       | the server, for this program and for [strata-http](https://github.com/GigLaboCom/mnemovi-strata-http) |
+| `src/engine.rs`    | the process, the queue, the line protocol                                                             |
+| `src/chat.rs`      | a dialogue as Qwen4's prompt                                                                          |
+| `src/tokenizer.rs` | text to token ids, for a prompt with a picture                                                        |
+| `src/model.rs`     | token ids to text, sampling defaults                                                                  |
+| `src/pack.rs`      | the `.basalt` file                                                                                    |
+| `src/openai.rs`    | the request checked, errors in OpenAI's shape                                                         |
+| `src/server.rs`    | the routes, the answer whole and streamed                                                             |
+| `src/stop.rs`      | stop sequences                                                                                        |
 
 The engine tokenizes a prompt of text by itself (`GENT`, Basalt 0.4.1 and
 later); one with a picture it takes only as ids (`GENI`), which is what the
