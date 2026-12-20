@@ -22,18 +22,22 @@ doc = false
 [dependencies]
 anyhow = "1"
 axum = "0.8"
+base64 = "0.22"
 clap = { version = "4", features = ["derive", "env"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
+regex = "1"
 serde = { version = "1", features = ["derive"] }
 # preserve_order: a JSON schema's properties reach the engine's grammar in the
 # order the client wrote them, which is the order the answer is written in.
 serde_json = { version = "1", features = ["preserve_order"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "process", "io-util", "signal", "sync", "time"] }
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "net", "process", "io-util", "signal", "sync", "time"] }
 tokio-util = "0.7"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [dev-dependencies]
+futures-util = { version = "0.3", default-features = false, features = ["async-await-macro"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream"] }
 
 [lints.clippy]

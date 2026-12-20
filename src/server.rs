@@ -1,4 +1,6 @@
-//! The routes: `/health`, `/v1/models`, `/v1/chat/completions`.
+//! The routes: `/health`, `/v1/models`, `/v1/chat/completions`, and those
+//! that share the card with other programs: `/v1/status`, `/v1/load`,
+//! `/v1/unload`, `/v1/vram`.
 
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -6,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{Request as HttpRequest, State as Shared};
+use axum::extract::{DefaultBodyLimit, Request as HttpRequest, State as Shared};
 use axum::http::{header, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
@@ -18,18 +20,19 @@ use serde_json::{json, Value};
 use tokio::time::timeout;
 
 use crate::engine::{Done, Event, Failure, Finish, Handle, Running, State};
-use crate::model::{Detokenizer, SamplingDefaults, Vocabulary};
-use crate::openai::{usage, ApiError, ChatRequest};
+use crate::model::{Detokenizer, Vocabulary};
+use crate::openai::{usage, Abilities, ApiError, ChatRequest};
 use crate::stop::StopWatch;
 
 /// When a client is told to come back while the engine loads or is busy.
 const RETRY_AFTER_S: u64 = 10;
+/// The largest request: a long text, or a few pictures.
+const BODY_BYTES: usize = 64 << 20;
 
 pub struct Server {
     pub engine: Handle,
     pub vocabulary: Vocabulary,
-    pub sampling: SamplingDefaults,
-    pub grammar: bool,
+    pub can: Abilities,
     pub model: String,
     pub api_key: Option<String>,
     /// How long a request may wait for the ones before it.
@@ -41,6 +44,11 @@ pub fn router(server: Arc<Server>) -> Router {
     let api = Router::new()
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat))
+        .route("/v1/status", get(status))
+        .route("/v1/load", post(load))
+        .route("/v1/unload", post(unload))
+        .route("/v1/vram", post(vram))
+        .layer(DefaultBodyLimit::max(BODY_BYTES))
         .route_layer(middleware::from_fn_with_state(server.clone(), authorize));
     Router::new().route("/health", get(health)).merge(api).with_state(server)
 }
@@ -67,14 +75,77 @@ fn same(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0, |differ, (a, b)| differ | (a ^ b)) == 0
 }
 
+/// 200 where a request would be taken: loaded, or loaded by the request.
 async fn health(Shared(server): Shared<Arc<Server>>) -> Response {
     let state = server.engine.state.borrow().clone();
-    match state {
-        State::Ready { context } => {
-            Json(json!({"status": "ok", "model": server.model, "context": context})).into_response()
+    let status = match state {
+        State::Ready { context, .. } => {
+            return Json(json!({"status": "ok", "model": server.model, "context": context})).into_response()
         }
-        State::Loading => (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"status": "loading"}))).into_response(),
+        State::Unloaded { .. } => return Json(json!({"status": "unloaded", "model": server.model})).into_response(),
+        State::Loading => "loading",
+        State::Unloading => "unloading",
+    };
+    (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"status": status}))).into_response()
+}
+
+async fn status(Shared(server): Shared<Arc<Server>>) -> Json<Value> {
+    let state = server.engine.state.borrow().clone();
+    let mut status = json!({"model": server.model, "vision": server.can.tokenizer.is_some()});
+    match state {
+        State::Ready { context, memory } => {
+            status["status"] = json!("loaded");
+            status["context"] = json!(context);
+            status["vram"] = json!(memory);
+        }
+        State::Unloaded { error } => {
+            status["status"] = json!("unloaded");
+            status["error"] = json!(error);
+        }
+        State::Loading => status["status"] = json!("loading"),
+        State::Unloading => status["status"] = json!("unloading"),
     }
+    Json(status)
+}
+
+/// An order without words. A body of JSON is asked for all the same: a page
+/// in a browser cannot send that type to this address without being let.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Nothing {}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Reserve {
+    /// `null`: what the engine was started with.
+    reserve_mib: Option<u64>,
+}
+
+type Body<T> = Result<Json<T>, JsonRejection>;
+
+fn read<T>(body: Body<T>) -> Result<T, ApiError> {
+    body.map(|Json(body)| body).map_err(|rejection| ApiError::unread(&rejection))
+}
+
+async fn load(Shared(server): Shared<Arc<Server>>, body: Body<Nothing>) -> Result<Json<Value>, ApiError> {
+    read(body)?;
+    let memory = server.engine.load().await.map_err(ApiError::refused)?;
+    Ok(Json(json!({"status": "loaded", "vram": memory})))
+}
+
+async fn unload(Shared(server): Shared<Arc<Server>>, body: Body<Nothing>) -> Result<Json<Value>, ApiError> {
+    read(body)?;
+    server.engine.unload().await.map_err(ApiError::refused)?;
+    Ok(Json(json!({"status": "unloaded"})))
+}
+
+async fn vram(Shared(server): Shared<Arc<Server>>, body: Body<Reserve>) -> Result<Json<Value>, ApiError> {
+    let mib = read(body)?.reserve_mib;
+    Ok(Json(match server.engine.reserve(mib).await.map_err(ApiError::refused)? {
+        Some(memory) => json!({"status": "ok", "vram": memory}),
+        // No engine to tell it: the next load starts with it.
+        None => json!({"status": "kept", "reserve_mib": mib}),
+    }))
 }
 
 async fn models(Shared(server): Shared<Arc<Server>>) -> Json<Value> {
@@ -84,15 +155,18 @@ async fn models(Shared(server): Shared<Arc<Server>>) -> Json<Value> {
     }))
 }
 
-async fn chat(
-    Shared(server): Shared<Arc<Server>>,
-    body: Result<Json<ChatRequest>, JsonRejection>,
-) -> Result<Response, ApiError> {
-    let Json(body) = body.map_err(|rejection| ApiError::invalid(rejection.body_text()))?;
+async fn chat(Shared(server): Shared<Arc<Server>>, body: Body<ChatRequest>) -> Result<Response, ApiError> {
+    let body = read(body)?;
     let stream = body.stream.unwrap_or(false);
-    let asked = body.check(server.sampling, server.grammar)?;
-    if *server.engine.state.borrow() == State::Loading {
-        return Err(ApiError::busy("the model is loading", RETRY_AFTER_S));
+    let asked = body.check(&server.can)?;
+    // A model that is not there is loaded for the request that asks for it.
+    let absent = match &*server.engine.state.borrow() {
+        State::Loading => Some("the model is loading"),
+        State::Unloading => Some("the model is being unloaded"),
+        State::Ready { .. } | State::Unloaded { .. } => None,
+    };
+    if let Some(why) = absent {
+        return Err(ApiError::busy(why, RETRY_AFTER_S));
     }
     let mut running = server
         .engine

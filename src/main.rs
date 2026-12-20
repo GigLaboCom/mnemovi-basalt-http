@@ -11,6 +11,7 @@ mod model;
 mod openai;
 mod server;
 mod stop;
+mod tokenizer;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -42,6 +43,9 @@ struct Arguments {
     /// How many seconds a request may wait for the ones before it, then 503.
     #[arg(long, env = "BASALT_HTTP_QUEUE_WAIT", default_value_t = 120)]
     queue_wait: u64,
+    /// Start without the model. `POST /v1/load` loads it, or the first request.
+    #[arg(long, env = "BASALT_HTTP_UNLOADED")]
+    unloaded: bool,
 }
 
 #[tokio::main]
@@ -62,13 +66,14 @@ async fn main() -> Result<()> {
 
     let config = config::RunConfig::load(&arguments.config)?;
     let path = config.model_file()?;
-    let model = tokio::task::spawn_blocking(move || model::read(&path)).await??;
+    let vision = config.vision();
+    let model = tokio::task::spawn_blocking(move || model::read(&path, vision)).await??;
     ensure!(
         model.protocol.as_deref() == Some("qwen4"),
         "the model's chat protocol is {:?}, and only qwen4 is written here",
         model.protocol
     );
-    tracing::info!(tokens = model.vocabulary.len(), sampling = ?model.sampling, "the model file is read");
+    tracing::info!(tokens = model.vocabulary.len(), sampling = ?model.sampling, vision, "the model file is read");
 
     // Bound before the engine loads: a port already taken is told at once,
     // and /health answers "loading" in the meantime.
@@ -81,8 +86,7 @@ async fn main() -> Result<()> {
     let router = server::router(Arc::new(server::Server {
         engine: handle,
         vocabulary: model.vocabulary,
-        sampling: model.sampling,
-        grammar,
+        can: openai::Abilities { sampling: model.sampling, grammar, tokenizer: model.tokenizer },
         model: name,
         api_key: arguments.api_key,
         queue_wait: Duration::from_secs(arguments.queue_wait),
@@ -98,7 +102,7 @@ async fn main() -> Result<()> {
     let engine = tokio::spawn({
         let shutdown = shutdown.clone();
         async move {
-            let ended = engine.run().await;
+            let ended = engine.run(!arguments.unloaded).await;
             // Without an engine there is nothing to serve.
             shutdown.cancel();
             ended

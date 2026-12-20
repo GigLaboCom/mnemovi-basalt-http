@@ -51,6 +51,12 @@ impl RunConfig {
         self.flag("--grammar") == Some("on")
     }
 
+    /// Whether the engine reads pictures. `--vision` is its own switch; the
+    /// modes of Basalt's server (`dynamic`, `cpu`) are not arguments of it.
+    pub fn vision(&self) -> bool {
+        self.args.iter().any(|arg| arg == "--vision")
+    }
+
     fn flag(&self, name: &str) -> Option<&str> {
         let mut args = self.args.iter();
         let mut value = None;
@@ -83,6 +89,8 @@ mod tests {
         assert!(config(&["--grammar=on"]).grammar());
         assert!(!config(&["--grammar", "on", "--grammar", "off"]).grammar());
         assert!(!config(&["--model", "a.basalt"]).grammar());
+        assert!(config(&["--grammar", "on", "--vision"]).vision());
+        assert!(!config(&["--vision-external"]).vision());
         assert_eq!(config(&["--model", "a.basalt"]).model_file().unwrap(), Path::new("/models/a.basalt"));
         assert_eq!(config(&["--model=/b.basalt"]).model_file().unwrap(), Path::new("/b.basalt"));
     }

@@ -23,7 +23,8 @@ The configuration is a Basalt run configuration:
 {
   "exe": "/opt/basalt/bin/basalt",
   "args": ["--model", "/models/Qwen4-35B-A3B-NVFP4.basalt",
-           "--kv", "int8", "--max-context", "32768", "--grammar", "on"],
+           "--kv", "int8", "--max-context", "32768",
+           "--grammar", "on", "--vision", "--vram-elastic"],
   "cwd": "/opt/basalt",
   "env": {"LD_LIBRARY_PATH": "/opt/cuda-13.2/lib"},
   "engine_ready_s": 900,
@@ -31,8 +32,12 @@ The configuration is a Basalt run configuration:
 }
 ```
 
-`--grammar on` is what holds an answer to a JSON schema; without it a request
-with `response_format` is refused.
+Three of the engine's switches open something here, and without them a request
+that needs it is refused:
+
+* `--grammar on`: an answer held to a JSON schema (`response_format`);
+* `--vision`: pictures in a message;
+* `--vram-elastic`: `POST /v1/vram`.
 
 Where a model's experts are split between the card and the processor, the same
 request does not give the same answer twice, at temperature 0 or with a `seed`
@@ -47,34 +52,81 @@ Basalt 0.10.0, RTX 5070 Ti 16 GB).
 | | `BASALT_HTTP_API_KEY` | none | asked for as `Authorization: Bearer …` |
 | `--queue` | `BASALT_HTTP_QUEUE` | 16 | requests that may wait |
 | `--queue-wait` | `BASALT_HTTP_QUEUE_WAIT` | 120 | seconds one may wait |
+| `--unloaded` | `BASALT_HTTP_UNLOADED` | off | start without the model |
 
 `RUST_LOG=basalt_http=debug` sets the log. A request is logged by its sizes and
 times, never by its text.
 
 ## What it answers
 
-* `GET /health`: 200 once the model is loaded, 503 before.
+* `GET /health`: 200 when a request would be taken, 503 while the model loads
+  or unloads.
 * `GET /v1/models`: the one model. The name in a request is not checked.
 * `POST /v1/chat/completions`: whole, or streamed with `"stream": true`.
 
-Taken: `messages` (system, developer, user, assistant; text), `max_tokens`,
+Taken: `messages` (system, developer, user, assistant), `max_tokens`,
 `max_completion_tokens`, `temperature`, `top_p`, `top_k`, `min_p`,
 `frequency_penalty`, `presence_penalty`, `seed`, `stop`, `stream_options`,
 `response_format` (`json_object`, `json_schema`). What a request leaves out
 comes from the model file. Thinking is always off.
 
-Refused with 400, by name: tools, images, `n` above 1, `logprobs`,
-`logit_bias`, thinking switched on.
+A user's message may hold pictures, as `image_url` parts with a `data:` URL in
+base64: JPEG, PNG, GIF or BMP, 64 MiB for the whole request. An address or a
+path is refused: the server fetches nothing and opens no file a request names.
+A picture is read as it is stored, so turn one whose EXIF says it lies on its
+side; `detail` is read past. On its way to the engine it lies for a moment in a
+folder only this user can open.
+
+Refused with 400, by name: tools, `n` above 1, `logprobs`, `logit_bias`,
+thinking switched on.
 
 | status | when |
 |---|---|
 | 400 | the request's own fault; `context_length_exceeded` when the prompt does not fit |
 | 401 | a wrong or missing key |
+| 409 | the engine will not lend the memory, and why |
 | 502 | the engine failed during the request; it is started again |
-| 503 + `Retry-After` | the model is loading, the queue is full, or the wait was too long |
+| 503 + `Retry-After` | the model is loading or was unloaded, the queue is full, or the wait was too long |
 
 The engine runs one request at a time. A client that disconnects stops its own
 answer, so the next one starts at once.
+
+## Sharing the card
+
+A program that needs the card for a while asks for a part of it, or for all of
+it. Each order is answered when it is done, so the memory is free by then.
+
+| | |
+|---|---|
+| `GET /v1/status` | `loaded`, `loading`, `unloading` or `unloaded`; the context; the engine's memory figures after the last order |
+| `POST /v1/vram` `{"reserve_mib": 3500}` | keep that much of the card free; `null` gives back what was lent |
+| `POST /v1/unload` `{}` | end the engine |
+| `POST /v1/load` `{}` | load the model |
+
+* An order waits for the request at work and goes before those that wait. An
+  unload sends these away with 503, so that they do not load the model again.
+* A request to an unloaded model loads it and waits; those that come while it
+  loads are told 503.
+* What the engine gives up of the card it keeps in RAM, and it refuses (409)
+  where there is too little. It works on as before.
+* A figure given while no model is loaded is kept for the next load, and what
+  is lent stays lent when the engine dies and is started again.
+* The body must be sent as `application/json`, so that a page in a browser
+  cannot give these orders.
+
+Measured on an RTX 5070 Ti 16 GB with 32 GB of RAM, Basalt 0.10.0,
+Qwen4-35B-A3B NVFP4, a context of 32768 (2026-12-20, one run):
+
+| | time | card in use |
+|---|---|---|
+| load | 58 s | 15.2 GB |
+| `reserve_mib` 2500 | 1.2 s | 13.7 GB |
+| `reserve_mib` 3500 | 0.9 s | 12.6 GB |
+| `reserve_mib` 12000, with 9.5 GB of RAM free | 2.5 s | 6.0 GB |
+| `null` after that | 3.0 s | 15.2 GB |
+| unload, with no request at work | 2.3 s | 1.0 GB, other programs' |
+
+A picture 1280 wide and an answer of 70 to 190 tokens took 0.9 to 1.7 s.
 
 ## How it is made
 
@@ -82,19 +134,27 @@ answer, so the next one starts at once.
 |---|---|
 | `src/engine.rs` | the process, the queue, the line protocol |
 | `src/chat.rs` | a dialogue as Qwen4's prompt |
+| `src/tokenizer.rs` | text to token ids, for a prompt with a picture |
 | `src/model.rs` | the `.basalt` file: token bytes, chat protocol, sampling defaults |
 | `src/openai.rs` | the request checked, errors in OpenAI's shape |
 | `src/server.rs` | the routes, the answer whole and streamed |
 | `src/stop.rs` | stop sequences |
 
-The engine tokenizes the prompt itself (`GENT`, Basalt 0.4.1 and later), so
-there is no tokenizer here. `tests/fixtures/qwen4.json` is the work of Qwen's
-own encoder, and `src/chat.rs` is held to it byte for byte
-(`scripts/chat-fixtures.py` writes it again). `tests/http.rs` runs the real
-program over HTTP with a fake engine: no GPU, no model.
+The engine tokenizes a prompt of text by itself (`GENT`, Basalt 0.4.1 and
+later); one with a picture it takes only as ids (`GENI`), which is what the
+tokenizer here is for. It came from [Wipemark](https://github.com/GigLaboCom/wipemark-app),
+by its owner's leave under this repository's licence.
+
+`tests/fixtures/qwen4.json` is the work of Qwen's own encoder, and
+`src/chat.rs` is held to it byte for byte (`scripts/chat-fixtures.py`);
+`tests/fixtures/tokens.json` is the same prompts by Basalt's own reference
+tokenizer, and `src/tokenizer.rs` is held to it id for id
+(`scripts/token-fixtures.py`). `tests/http.rs` runs the real program over HTTP
+with a fake engine: no GPU, no model.
 
 ```sh
 cargo test
+BASALT_HTTP_TEST_MODEL=/models/Qwen4-35B-A3B-NVFP4.basalt cargo test -- --ignored   # the tokenizer; no GPU
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ```
@@ -102,5 +162,5 @@ cargo fmt --check
 ## Licence
 
 MIT, see [LICENSE](LICENSE); as are Basalt and Strata, whose notices are in
-[THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES). The engine and the model are not
+[THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES) beside llama.cpp's and Qwen's. The engine and the model are not
 included: get Basalt from its own releases, and mind the model's own licence.

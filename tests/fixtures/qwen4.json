@@ -451,6 +451,169 @@
   "messages": [
    {
     "role": "user",
+    "content": [
+     {
+      "type": "image_url",
+      "image_url": {
+       "url": "data:,"
+      }
+     },
+     {
+      "type": "text",
+      "text": "Что здесь?"
+     }
+    ]
+   }
+  ],
+  "text": "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>Что здесь?<|im_end|>\n<|im_start|>assistant\n<think></think>",
+  "plain": [
+   [
+    19,
+    50
+   ],
+   [
+    121,
+    139
+   ]
+  ],
+  "cuts": [
+   19,
+   50,
+   61,
+   78,
+   121,
+   139,
+   150,
+   172,
+   179
+  ]
+ },
+ {
+  "messages": [
+   {
+    "role": "system",
+    "content": "s"
+   },
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "a "
+     },
+     {
+      "type": "image_url",
+      "image_url": {
+       "url": "data:,"
+      }
+     },
+     {
+      "type": "image_url",
+      "image_url": {
+       "url": "data:,"
+      }
+     },
+     {
+      "type": "text",
+      "text": " <|image_pad|> b"
+     }
+    ]
+   },
+   {
+    "role": "assistant",
+    "content": "c"
+   },
+   {
+    "role": "user",
+    "content": "d"
+   }
+  ],
+  "text": "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>system\ns<|im_end|>\n<|im_start|>user\na <|vision_start|><|image_pad|><|vision_end|><|vision_start|><|image_pad|><|vision_end|> <|image_pad|> b<|im_end|>\n<|im_start|>assistant\n<think></think>c<|im_end|>\n<|im_start|>user\nd<|im_end|>\n<|im_start|>assistant\n<think></think>",
+  "plain": [
+   [
+    19,
+    50
+   ],
+   [
+    80,
+    81
+   ],
+   [
+    109,
+    111
+   ],
+   [
+    197,
+    213
+   ],
+   [
+    261,
+    262
+   ],
+   [
+    290,
+    291
+   ]
+  ],
+  "cuts": [
+   19,
+   50,
+   61,
+   80,
+   81,
+   92,
+   109,
+   111,
+   154,
+   197,
+   213,
+   224,
+   246,
+   253,
+   261,
+   262,
+   272,
+   273,
+   290,
+   291,
+   302,
+   324,
+   331
+  ]
+ },
+ {
+  "messages": [
+   {
+    "role": "user",
+    "content": "it's   42\t\tline\r\n\n  x = [1,2,3];  你好，世界 こんにちは é „Grüße“ 👍🏽 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa   "
+   }
+  ],
+  "text": "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nit's   42\t\tline\r\n\n  x = [1,2,3];  你好，世界 こんにちは é „Grüße“ 👍🏽 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa   <|im_end|>\n<|im_start|>assistant\n<think></think>",
+  "plain": [
+   [
+    19,
+    50
+   ],
+   [
+    78,
+    205
+   ]
+  ],
+  "cuts": [
+   19,
+   50,
+   61,
+   78,
+   205,
+   216,
+   238,
+   245
+  ]
+ },
+ {
+  "messages": [
+   {
+    "role": "user",
     "content": "a"
    },
    {

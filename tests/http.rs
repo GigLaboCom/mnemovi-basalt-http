@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
+use base64::prelude::{Engine as _, BASE64_STANDARD};
 use reqwest::{Client, Response, StatusCode};
 use serde_json::{json, Value};
 
@@ -59,6 +60,15 @@ impl Server {
         (response.status(), response.json().await.unwrap())
     }
 
+    async fn order(&self, path: &str, body: Value) -> (StatusCode, Value) {
+        let response = self.client.post(format!("{}{path}", self.base)).json(&body).send().await.unwrap();
+        (response.status(), response.json().await.unwrap())
+    }
+
+    async fn status(&self) -> Value {
+        self.get("/v1/status").await.json().await.unwrap()
+    }
+
     /// The lines the engine was sent, and `START` for each time it started.
     fn sent(&self) -> Vec<String> {
         let log = std::fs::read_to_string(self.dir.join("engine.log")).unwrap_or_default();
@@ -96,7 +106,7 @@ fn command(dir: &Path, options: &[&str], engine_env: &[(&str, &str)]) -> Command
     let config = dir.join("run.json");
     let run = json!({
         "exe": env!("CARGO_BIN_EXE_basalt-http-fake"),
-        "args": ["--model", model, "--grammar", "on"],
+        "args": ["--model", model, "--grammar", "on", "--vision"],
         "env": env,
         "model_name": "tiny",
     });
@@ -114,8 +124,8 @@ fn command(dir: &Path, options: &[&str], engine_env: &[(&str, &str)]) -> Command
     command
 }
 
-/// A Basalt model file of one part: a token for every byte, then `<|im_start|>`
-/// (256), `<|im_end|>` (257), `<think>` (258) and `</think>` (259).
+/// A Basalt model file of one part: a token for every byte, then the markers
+/// from `<|im_start|>` (256) on.
 fn model_file() -> Vec<u8> {
     let mut vocab = serde_json::Map::new();
     let mut shifted = 255;
@@ -129,7 +139,15 @@ fn model_file() -> Vec<u8> {
         vocab.insert(char::from_u32(code).unwrap().to_string(), json!(byte));
     }
     let mut types = vec![1; 256];
-    let special = [("<|im_start|>", 3), ("<|im_end|>", 3), ("<think>", 4), ("</think>", 4)];
+    let special = [
+        ("<|im_start|>", 3),
+        ("<|im_end|>", 3),
+        ("<think>", 4),
+        ("</think>", 4),
+        ("<|vision_start|>", 3),
+        ("<|image_pad|>", 3),
+        ("<|vision_end|>", 3),
+    ];
     for (id, (token, kind)) in special.into_iter().enumerate() {
         vocab.insert(token.to_owned(), json!(256 + id));
         types.push(kind);
@@ -142,6 +160,8 @@ fn model_file() -> Vec<u8> {
     let sections = [
         ("tokenizer/vocab.json", Value::Object(vocab).to_string()),
         ("tokenizer/token_type.json", json!(types).to_string()),
+        ("tokenizer/merges.txt", String::new()),
+        ("tokenizer/tokenizer.json", json!({"model": "gpt2", "pre": "qwen4"}).to_string()),
         ("meta", meta.to_string()),
     ];
     let mut file = vec![0; 64 << 10];
@@ -369,12 +389,133 @@ async fn a_schema_reaches_the_engine_in_its_own_order() {
     );
 }
 
+/// A PNG as far as its first eight bytes say, and `rest` after them.
+fn picture(rest: &str) -> Value {
+    let bytes = [&b"\x89PNG\r\n\x1a\n"[..], rest.as_bytes()].concat();
+    json!({"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{}", BASE64_STANDARD.encode(bytes))}})
+}
+
+#[tokio::test]
+async fn pictures_stand_where_the_message_has_them() {
+    let server = Server::ready("pictures", &[]).await;
+    let text = |text: &str| json!({"type": "text", "text": text});
+    let parts = json!([picture("ab"), text("Что <|image_pad|>"), picture("abc"), text("?")]);
+    let (status, answer) = server.ask(json!({"messages": [{"role": "user", "content": parts}]})).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    // Each pad once for every row, the one that is text as it was, then the
+    // file of the rows: the first picture's, the second's.
+    assert_eq!(
+        answer["choices"][0]["message"]["content"],
+        "<|vision_start|><|image_pad|><|image_pad|><|vision_end|>Что <|image_pad|>\
+         <|vision_start|><|image_pad|><|image_pad|><|image_pad|><|vision_end|>?2,3,"
+    );
+    let line = server.sent().into_iter().find(|line| line.starts_with("ENC ")).unwrap();
+    let dir = Path::new(line.split(' ').nth(1).unwrap()).parent().unwrap().to_owned();
+    until(async || !dir.exists()).await;
+
+    let broken = json!({"messages": [{"role": "user", "content": [picture("broken")]}]});
+    let (status, answer) = server.ask(broken).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(answer["error"]["message"], "a picture could not be read: cannot read the image");
+    assert_eq!(server.ask(user("next")).await.0, StatusCode::OK);
+    assert_eq!(server.count("START"), 1);
+}
+
+#[tokio::test]
+async fn an_unloaded_model_is_gone_until_it_is_asked_for() {
+    let server = Server::ready("unload", &[]).await;
+    for _ in 0..2 {
+        assert_eq!(server.order("/v1/unload", json!({})).await, (StatusCode::OK, json!({"status": "unloaded"})));
+    }
+    assert_eq!(server.sent().last().map(String::as_str), Some("QUIT"));
+    assert_eq!(server.status().await["status"], "unloaded");
+    assert_eq!(server.get("/health").await.status(), StatusCode::OK);
+    // By a request, and by an order.
+    let (status, answer) = server.ask(user("hi")).await;
+    assert_eq!((status, &answer["choices"][0]["message"]["content"]), (StatusCode::OK, &json!("hi")));
+    assert_eq!(server.count("START"), 2);
+    server.order("/v1/unload", json!({})).await;
+    for _ in 0..2 {
+        assert_eq!(server.order("/v1/load", json!({})).await.0, StatusCode::OK);
+    }
+    assert_eq!(server.count("START"), 3);
+    assert_eq!(server.status().await["status"], "loaded");
+}
+
+#[tokio::test]
+async fn a_load_under_way_is_given_up_for_an_unload() {
+    let gate = std::env::temp_dir().join(format!("basalt-http-unload-gate-{}", std::process::id()));
+    std::fs::write(&gate, "").unwrap();
+    let server = Server::start("unloading", &["--unloaded"], &[("FAKE_LOADING", gate.to_str().unwrap())], &[]);
+    until(async || server.status().await["status"] == "unloaded").await;
+    assert_eq!(server.count("START"), 0);
+    let (load, unload) = tokio::join!(server.order("/v1/load", json!({})), async {
+        until(async || server.count("START") == 1).await;
+        server.order("/v1/unload", json!({})).await
+    });
+    assert_eq!(load.0, StatusCode::SERVICE_UNAVAILABLE, "{}", load.1);
+    assert_eq!(unload.0, StatusCode::OK);
+    std::fs::remove_file(&gate).unwrap();
+    assert_eq!(server.ask(user("hi")).await.0, StatusCode::OK);
+    assert_eq!(server.count("START"), 2);
+}
+
+#[tokio::test]
+async fn memory_is_lent_and_stays_lent_over_a_new_start() {
+    let server = Server::ready("vram", &[]).await;
+    assert_eq!(server.status().await["vram"], Value::Null);
+    let lent = json!({"reserve_mib": 2500, "vram_free_mib": 2200});
+    let (status, answer) = server.order("/v1/vram", json!({"reserve_mib": 2500})).await;
+    assert_eq!((status, &answer["vram"]), (StatusCode::OK, &lent));
+    // A refusal says why and changes nothing.
+    let (status, answer) = server.order("/v1/vram", json!({"reserve_mib": 4500})).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(answer["error"]["message"], "1025 MiB of RAM needed, 472 free (nothing changed)");
+    assert_eq!(server.status().await["vram"], lent);
+    // Whoever borrowed it has it still when the engine comes back.
+    assert_eq!(server.ask(user("die")).await.0, StatusCode::BAD_GATEWAY);
+    until(async || server.status().await["vram"] == lent).await;
+    assert_eq!(server.count("VRAM 2500"), 2);
+    // With no engine there the figure is kept for the next one.
+    server.order("/v1/unload", json!({})).await;
+    let kept = server.order("/v1/vram", json!({"reserve_mib": 3000})).await;
+    assert_eq!(kept, (StatusCode::OK, json!({"status": "kept", "reserve_mib": 3000})));
+    let (_, loaded) = server.order("/v1/load", json!({})).await;
+    assert_eq!(loaded["vram"]["reserve_mib"], 3000);
+    let (_, back) = server.order("/v1/vram", json!({"reserve_mib": null})).await;
+    assert_eq!(back["vram"]["reserve_mib"], 544);
+}
+
+#[tokio::test]
+async fn a_load_that_fails_is_told_and_the_server_stays() {
+    let server = Server::start("fails", &["--unloaded"], &[("FAKE_BROKEN", "1")], &[]);
+    let (status, answer) = server.order("/v1/load", json!({})).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert!(answer["error"]["message"].as_str().unwrap().contains("did not start"), "{answer}");
+    assert_eq!(server.ask(user("hi")).await.0, StatusCode::BAD_GATEWAY);
+    until(async || server.status().await["status"] == "unloaded").await;
+    assert!(server.status().await["error"].as_str().unwrap().contains("did not start"));
+}
+
+/// What a page in a browser could send here unasked.
+#[tokio::test]
+async fn an_order_that_is_not_json_is_refused() {
+    let server = Server::ready("orders", &[]).await;
+    for path in ["/v1/load", "/v1/unload", "/v1/vram"] {
+        let plain = server.client.post(format!("{}{path}", server.base)).body("{}").send().await.unwrap();
+        assert_eq!(plain.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE, "{path}");
+        assert_eq!(server.order(path, json!({"typo": 1})).await.0, StatusCode::BAD_REQUEST, "{path}");
+    }
+    assert_eq!(server.status().await["status"], "loaded");
+}
+
 #[tokio::test]
 async fn a_key_is_asked_for_everywhere_but_health() {
     let server = Server::start("key", &[], &[], &[("BASALT_HTTP_API_KEY", "right")]);
     server.until_ready().await;
     assert_eq!(server.get("/v1/models").await.status(), StatusCode::UNAUTHORIZED);
     assert_eq!(server.ask(user("hi")).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(server.order("/v1/unload", json!({})).await.0, StatusCode::UNAUTHORIZED);
     let wrong = server.chat(&user("hi")).bearer_auth("wrong").send().await.unwrap();
     assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
     let right = server.chat(&user("hi")).bearer_auth("right").send().await.unwrap();

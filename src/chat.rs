@@ -17,9 +17,20 @@ pub enum Role {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Message {
     pub role: Role,
-    /// The text, in the parts the client sent it in.
-    pub parts: Vec<String>,
+    /// What it says, in the parts the client sent it in.
+    pub parts: Vec<Part>,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Part {
+    Text(String),
+    /// A picture's place. The engine puts its rows where the pad stands.
+    Picture,
+}
+
+/// The one token of the prompt each row of a picture takes the place of.
+pub const PICTURE_PAD: &str = "<|image_pad|>";
+const PICTURE: &str = "<|vision_start|><|image_pad|><|vision_end|>";
 
 /// The prompt as `GENT` takes it: the text, the byte spans that are data, and
 /// the byte offsets where tokenizing starts afresh.
@@ -43,6 +54,13 @@ impl Prompt {
         }
     }
 
+    fn part(&mut self, part: &Part) {
+        match part {
+            Part::Text(text) => self.data(text),
+            Part::Picture => self.markup(PICTURE),
+        }
+    }
+
     fn segment(&mut self, text: &str) {
         if !text.is_empty() {
             if !self.text.is_empty() {
@@ -55,7 +73,7 @@ impl Prompt {
 
 pub fn qwen4(messages: &[Message]) -> Prompt {
     let mut prompt = Prompt::default();
-    turn(&mut prompt, "system", &["Reasoning effort is set to off.".to_owned()]);
+    turn(&mut prompt, "system", &[Part::Text("Reasoning effort is set to off.".to_owned())]);
     for message in messages {
         match message.role {
             Role::System => turn(&mut prompt, "system", &message.parts),
@@ -64,8 +82,8 @@ pub fn qwen4(messages: &[Message]) -> Prompt {
                 prompt.markup("<|im_start|>assistant\n");
                 prompt.markup("<think>");
                 prompt.markup("</think>");
-                for part in trimmed(&message.parts) {
-                    prompt.data(part);
+                for part in &trimmed(&message.parts) {
+                    prompt.part(part);
                 }
                 prompt.markup("<|im_end|>");
                 prompt.markup("\n");
@@ -78,27 +96,27 @@ pub fn qwen4(messages: &[Message]) -> Prompt {
     prompt
 }
 
-fn turn(prompt: &mut Prompt, role: &str, parts: &[String]) {
+fn turn(prompt: &mut Prompt, role: &str, parts: &[Part]) {
     prompt.markup(&format!("<|im_start|>{role}\n"));
     for part in parts {
-        prompt.data(part);
+        prompt.part(part);
     }
     prompt.markup("<|im_end|>\n");
 }
 
 /// An earlier answer without the white space around it: parts that are only
 /// white space at either end go, and the outermost ones left are trimmed.
-fn trimmed(parts: &[String]) -> Vec<&str> {
-    let mut parts: Vec<&str> = parts.iter().map(String::as_str).collect();
-    while let Some(first) = parts.first_mut() {
-        *first = first.trim_start();
+fn trimmed(parts: &[Part]) -> Vec<Part> {
+    let mut parts = parts.to_vec();
+    while let Some(Part::Text(first)) = parts.first_mut() {
+        *first = first.trim_start().to_owned();
         if !first.is_empty() {
             break;
         }
         parts.remove(0);
     }
-    while let Some(last) = parts.last_mut() {
-        *last = last.trim_end();
+    while let Some(Part::Text(last)) = parts.last_mut() {
+        last.truncate(last.trim_end().len());
         if !last.is_empty() {
             break;
         }
@@ -112,7 +130,7 @@ mod tests {
     use super::*;
 
     fn message(role: Role, parts: &[&str]) -> Message {
-        Message { role, parts: parts.iter().map(|part| (*part).to_owned()).collect() }
+        Message { role, parts: parts.iter().map(|part| Part::Text((*part).to_owned())).collect() }
     }
 
     #[test]
@@ -156,12 +174,15 @@ mod tests {
                     },
                     parts: match &message["content"] {
                         serde_json::Value::Null => Vec::new(),
-                        serde_json::Value::String(text) => vec![text.clone()],
+                        serde_json::Value::String(text) => vec![Part::Text(text.clone())],
                         parts => parts
                             .as_array()
                             .unwrap()
                             .iter()
-                            .map(|part| part["text"].as_str().unwrap().to_owned())
+                            .map(|part| match part["text"].as_str() {
+                                Some(text) => Part::Text(text.to_owned()),
+                                None => Part::Picture,
+                            })
                             .collect(),
                     },
                 })

@@ -1,7 +1,8 @@
 //! A stand-in for `basalt --serve`: the line protocol and nothing else. It
 //! answers with the last user message, one byte a token, and what it does
-//! otherwise is chosen by that message. Every line it is sent goes to the file
-//! `FAKE_LOG` names.
+//! otherwise is chosen by that message. A picture is as many rows as it has
+//! bytes after its first eight, and an answer about pictures ends with the
+//! rows' file. Every line it is sent goes to the file `FAKE_LOG` names.
 
 use std::io::{BufRead, Read, Write};
 use std::sync::mpsc;
@@ -52,9 +53,33 @@ fn main() {
         if head == "QUIT" {
             return;
         }
-        if !head.starts_with("GENT ") {
-            continue;
+        let words: Vec<&str> = head.split(' ').collect();
+        match words[0] {
+            "VRAM" => {
+                match words.get(1) {
+                    Some(&"4500") => println!("ERR VRAM: 1025 MiB of RAM needed, 472 free (nothing changed)"),
+                    mib => println!("VRAM reserve_mib={} vram_free_mib=2200", mib.unwrap_or(&"544")),
+                }
+                continue;
+            }
+            "ENC" => {
+                let picture = std::fs::read(words[1]).expect("the picture");
+                if picture.ends_with(b"broken") {
+                    println!("ENC ERR cannot read the image");
+                } else {
+                    let rows = picture.len() - 8;
+                    std::fs::write(words[2], format!("{rows},")).expect("the rows");
+                    println!("ENC OK {rows} 1 {rows} 1.0");
+                }
+                continue;
+            }
+            "GENT" | "GENI" => {}
+            _ => continue,
         }
+        let (text, rows) = match words.as_slice() {
+            ["GENI", .., file, ids] => (spelled(ids), std::fs::read_to_string(file).expect("the rows")),
+            _ => (text, String::new()),
+        };
         let cap: usize = head.split(' ').nth(1).and_then(|n| n.parse().ok()).expect("a cap");
         let asked = text.rsplit("<|im_start|>user\n").next().unwrap_or_default();
         let asked = asked.split("<|im_end|>").next().unwrap_or_default();
@@ -77,7 +102,7 @@ fn main() {
         }
         println!("PT {prompt} {cap}");
         println!("PP {prompt} {prompt} 1.0");
-        let mut tokens: Vec<usize> = asked.bytes().map(usize::from).collect();
+        let mut tokens: Vec<usize> = asked.bytes().chain(rows.bytes()).map(usize::from).collect();
         let mut finish = "stop";
         if tokens.len() >= cap {
             tokens.truncate(cap);
@@ -104,4 +129,18 @@ fn main() {
         }
         println!("DONE {generated} {prompt} 1.5 2.5 {finish} 0 0 3 0 0");
     }
+}
+
+/// The ids of the tests' own model file back as text: a byte each, then the markers.
+fn spelled(ids: &str) -> String {
+    const MARKERS: [&str; 7] =
+        ["<|im_start|>", "<|im_end|>", "<think>", "</think>", "<|vision_start|>", "<|image_pad|>", "<|vision_end|>"];
+    let mut bytes = Vec::new();
+    for id in ids.split(',').map(|id| id.parse::<usize>().expect("an id")) {
+        match u8::try_from(id) {
+            Ok(byte) => bytes.push(byte),
+            Err(_) => bytes.extend_from_slice(MARKERS[id - 256].as_bytes()),
+        }
+    }
+    String::from_utf8(bytes).expect("UTF-8")
 }

@@ -1,8 +1,6 @@
 //! What the server needs of a Basalt model file (`.basalt`): the bytes each
-//! token stands for, the chat protocol, and the model's own sampling defaults.
-//!
-//! The engine reads the prompt as text (`GENT`), so there is no tokenizer
-//! here — only the way back from token ids to text.
+//! token stands for, the chat protocol, the model's own sampling defaults, and
+//! its tokenizer where a prompt is sent as ids.
 //!
 //! The layout is Basalt's (`tools/model_file.py`), little endian: a 64-byte
 //! header (`BASALTMF`, version `u32`, sections `u32`, file bytes `u64`, this
@@ -17,6 +15,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, ensure, Context, Result};
 
+use crate::tokenizer::Tokenizer;
+
 const MAGIC: &[u8; 8] = b"BASALTMF";
 const HEADER: usize = 64 << 10;
 const HEAD: usize = 64;
@@ -26,11 +26,13 @@ const SECTION_LIMIT: u64 = 256 << 20;
 
 /// GGUF token types: a control token is never text, a user-defined one is its
 /// own spelling.
-const CONTROL: u64 = 3;
-const USER_DEFINED: u64 = 4;
+pub const CONTROL: u64 = 3;
+pub const USER_DEFINED: u64 = 4;
 
 pub struct Model {
     pub vocabulary: Vocabulary,
+    /// Where a prompt may hold a picture: the engine takes one as ids.
+    pub tokenizer: Option<Tokenizer>,
     /// `qwen4`, or what else the pack says its chat is written in.
     pub protocol: Option<String>,
     pub sampling: SamplingDefaults,
@@ -45,14 +47,22 @@ pub struct SamplingDefaults {
     pub min_p: Option<f64>,
 }
 
-pub fn read(path: &Path) -> Result<Model> {
+pub fn read(path: &Path, tokenizer: bool) -> Result<Model> {
     let pack = Pack::open(path)?;
-    let vocab: HashMap<String, usize> = pack.json("tokenizer/vocab.json")?;
+    let vocab: HashMap<String, u32> = pack.json("tokenizer/vocab.json")?;
     let types: Vec<u64> = pack.json("tokenizer/token_type.json")?;
     let meta: Meta = pack.json("meta")?;
     let facts = meta.gguf_kv;
+    let vocabulary = Vocabulary::new(&vocab, &types)?;
+    let tokenizer = if tokenizer {
+        let merges = String::from_utf8(pack.read("tokenizer/merges.txt")?).context("the merges are not UTF-8")?;
+        Some(Tokenizer::new(vocab, &types, &merges, &pack.json("tokenizer/tokenizer.json")?)?)
+    } else {
+        None
+    };
     Ok(Model {
-        vocabulary: Vocabulary::new(vocab, &types)?,
+        vocabulary,
+        tokenizer,
         protocol: facts.protocol.filter(|name| !name.is_empty()).or(facts.pre.filter(|pre| pre == "qwen4")),
         sampling: SamplingDefaults {
             temperature: facts.temperature.map(shortest),
@@ -97,11 +107,11 @@ pub struct Vocabulary {
 }
 
 impl Vocabulary {
-    fn new(vocab: HashMap<String, usize>, types: &[u64]) -> Result<Vocabulary> {
+    fn new(vocab: &HashMap<String, u32>, types: &[u64]) -> Result<Vocabulary> {
         let mut tokens = vec![None; vocab.len()];
         for (token, id) in vocab {
-            let slot = tokens.get_mut(id).context("a token id outside the vocabulary")?;
-            ensure!(slot.replace(token).is_none(), "two tokens share the id {id}");
+            let slot = tokens.get_mut(*id as usize).context("a token id outside the vocabulary")?;
+            ensure!(slot.replace(token.as_str()).is_none(), "two tokens share the id {id}");
         }
         let alphabet = byte_alphabet();
         let (mut bytes, mut ends) = (Vec::new(), Vec::with_capacity(tokens.len()));
@@ -290,6 +300,26 @@ fn u64_at(bytes: &[u8], at: usize) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chat::Prompt;
+
+    /// Every prompt of `qwen4.json` as Basalt's own reference tokenizer reads
+    /// it (`scripts/token-fixtures.py`). Needs the model's file, no card.
+    #[test]
+    #[ignore = "needs Qwen4-35B-A3B's .basalt file: BASALT_HTTP_TEST_MODEL=<file>"]
+    fn a_real_models_prompts_are_the_ids_basalt_makes_of_them() {
+        let path = std::env::var_os("BASALT_HTTP_TEST_MODEL").expect("BASALT_HTTP_TEST_MODEL");
+        let tokenizer = read(Path::new(&path), true).unwrap().tokenizer.unwrap();
+        let cases: Vec<serde_json::Value> = serde_json::from_str(include_str!("../tests/fixtures/qwen4.json")).unwrap();
+        let ids: Vec<Vec<u32>> = serde_json::from_str(include_str!("../tests/fixtures/tokens.json")).unwrap();
+        assert_eq!(cases.len(), ids.len());
+        for (case, ids) in cases.into_iter().zip(ids) {
+            let text = case["text"].as_str().unwrap().to_owned();
+            let plain = serde_json::from_value(case["plain"].clone()).unwrap();
+            let cuts = serde_json::from_value(case["cuts"].clone()).unwrap();
+            let prompt = Prompt { text, plain, cuts };
+            assert_eq!(tokenizer.encode(&prompt), ids, "{}", prompt.text);
+        }
+    }
 
     #[test]
     fn a_character_cut_between_tokens_waits_for_its_last_byte() {
@@ -306,7 +336,7 @@ mod tests {
     #[test]
     fn a_token_is_its_bytes_a_control_token_is_nothing() {
         let vocab = HashMap::from([("Ġhi".to_owned(), 0), ("<|im_end|>".to_owned(), 1), ("<think>".to_owned(), 2)]);
-        let vocabulary = Vocabulary::new(vocab, &[1, CONTROL, USER_DEFINED]).unwrap();
+        let vocabulary = Vocabulary::new(&vocab, &[1, CONTROL, USER_DEFINED]).unwrap();
         assert_eq!(vocabulary.bytes(0), b" hi");
         assert_eq!(vocabulary.bytes(1), b"");
         assert_eq!(vocabulary.bytes(2), b"<think>");

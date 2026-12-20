@@ -5,15 +5,18 @@
 //! name, never read past: a client that asked for tools and silently got prose
 //! has no way to tell.
 
+use axum::extract::rejection::JsonRejection;
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use base64::prelude::{Engine as _, BASE64_STANDARD};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::chat::{self, Message, Role};
-use crate::engine::{Done, Failure, Request, Sampling};
+use crate::chat::{self, Message, Part, Prompt, Role, PICTURE_PAD};
+use crate::engine::{Done, Failure, Input, Request, Sampling};
 use crate::model::SamplingDefaults;
+use crate::tokenizer::Tokenizer;
 
 #[derive(Debug, Deserialize)]
 pub struct ChatRequest {
@@ -50,14 +53,20 @@ struct WireMessage {
 #[serde(untagged)]
 enum Content {
     Text(String),
-    Parts(Vec<Part>),
+    Parts(Vec<WirePart>),
 }
 
 #[derive(Debug, Deserialize)]
-struct Part {
+struct WirePart {
     #[serde(rename = "type")]
     kind: String,
     text: Option<String>,
+    image_url: Option<ImageUrl>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ImageUrl {
+    url: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -77,6 +86,15 @@ enum Stop {
     Many(Vec<String>),
 }
 
+/// What the model and the engine as it was started can do.
+pub struct Abilities {
+    pub sampling: SamplingDefaults,
+    /// An answer can be held to a JSON schema.
+    pub grammar: bool,
+    /// There where the engine reads pictures: a prompt with one goes as ids.
+    pub tokenizer: Option<Tokenizer>,
+}
+
 /// A request checked: what the engine is asked, and what is the server's to do.
 pub struct Asked {
     pub request: Request,
@@ -87,7 +105,8 @@ pub struct Asked {
 impl ChatRequest {
     /// # Errors
     /// A field out of range, or one this server does not serve.
-    pub fn check(self, defaults: SamplingDefaults, grammar_on: bool) -> Result<Asked, ApiError> {
+    pub fn check(self, can: &Abilities) -> Result<Asked, ApiError> {
+        let defaults = can.sampling;
         let refuse = |field: &'static str, why: &str| Err(ApiError::field(field, why));
         if self.tools.is_some_and(|tools| !tools.is_empty()) {
             return refuse("tools", "tools are not served here");
@@ -137,23 +156,43 @@ impl ChatRequest {
             return refuse("stop", "an empty stop sequence");
         }
         let grammar = grammar(self.response_format.as_ref())?;
-        if grammar.is_some() && !grammar_on {
+        if grammar.is_some() && !can.grammar {
             return refuse("response_format", "the engine was started without `--grammar on`");
         }
         if self.messages.is_empty() {
             return refuse("messages", "must not be empty");
         }
-        let messages = self.messages.into_iter().map(WireMessage::read).collect::<Result<Vec<_>, _>>()?;
+        let mut pictures = Vec::new();
+        let messages =
+            self.messages.into_iter().map(|message| message.read(&mut pictures)).collect::<Result<Vec<_>, _>>()?;
         Ok(Asked {
-            request: Request { prompt: chat::qwen4(&messages), max_new, sampling, grammar },
+            request: Request { input: input(chat::qwen4(&messages), pictures, can)?, max_new, sampling, grammar },
             stop,
             include_usage: self.stream_options.and_then(|options| options.include_usage).unwrap_or(false),
         })
     }
 }
 
+fn input(prompt: Prompt, pictures: Vec<Vec<u8>>, can: &Abilities) -> Result<Input, ApiError> {
+    if pictures.is_empty() {
+        return Ok(Input::Text(prompt));
+    }
+    let Some(tokenizer) = &can.tokenizer else {
+        return Err(ApiError::field("messages", "the engine was started without `--vision`: it reads no pictures"));
+    };
+    let pad = tokenizer.marker(PICTURE_PAD);
+    let ids = tokenizer.encode(&prompt);
+    // Only the markup makes this token: a message that spells it is text.
+    let pads: Vec<usize> = (0..ids.len()).filter(|at| Some(ids[*at]) == pad).collect();
+    if pads.len() != pictures.len() {
+        return Err(ApiError::field("messages", "the model has no place for a picture"));
+    }
+    Ok(Input::Ids { ids, pads, pictures })
+}
+
 impl WireMessage {
-    fn read(self) -> Result<Message, ApiError> {
+    /// The message, its pictures put behind those of the messages before it.
+    fn read(self, pictures: &mut Vec<Vec<u8>>) -> Result<Message, ApiError> {
         let role = match self.role.as_str() {
             "system" | "developer" => Role::System,
             "user" => Role::User,
@@ -162,20 +201,45 @@ impl WireMessage {
         };
         let parts = match self.content {
             None => Vec::new(),
-            Some(Content::Text(text)) => vec![text],
+            Some(Content::Text(text)) => vec![Part::Text(text)],
             Some(Content::Parts(parts)) => parts
                 .into_iter()
-                .map(|part| match (part.kind.as_str(), part.text) {
-                    ("text", Some(text)) => Ok(text),
-                    (kind, _) => Err(ApiError::field(
+                .map(|part| match part {
+                    WirePart { kind, text: Some(text), .. } if kind == "text" => Ok(Part::Text(text)),
+                    WirePart { kind, image_url: Some(image), .. } if kind == "image_url" => {
+                        if role != Role::User {
+                            return Err(ApiError::field("messages", "only a user's message may hold a picture"));
+                        }
+                        pictures.push(picture(&image.url).map_err(|why| ApiError::field("messages", why))?);
+                        Ok(Part::Picture)
+                    }
+                    WirePart { kind, .. } => Err(ApiError::field(
                         "messages",
-                        &format!("a content part of type {kind:?} is not served here, only text"),
+                        &format!("a content part of type {kind:?} is not served here, only text and image_url"),
                     )),
                 })
                 .collect::<Result<_, _>>()?,
         };
         Ok(Message { role, parts })
     }
+}
+
+/// The bytes of a `data:` URL. Nothing is fetched and no file is opened: an
+/// address in a request is somebody else's word.
+fn picture(url: &str) -> Result<Vec<u8>, &'static str> {
+    let data = url
+        .strip_prefix("data:")
+        .and_then(|rest| rest.split_once(','))
+        .filter(|(kind, _)| kind.ends_with(";base64"))
+        .map(|(_, data)| data)
+        .ok_or("image_url: only a data: URL in base64 is read here, no address and no file")?;
+    let bytes = BASE64_STANDARD.decode(data).map_err(|_| "image_url: the base64 does not read")?;
+    // What the engine's own decoder reads.
+    let known = [&b"\xff\xd8\xff"[..], b"\x89PNG\r\n\x1a\n", b"GIF87a", b"GIF89a", b"BM"];
+    if !known.iter().any(|start| bytes.starts_with(start)) {
+        return Err("image_url: not a JPEG, PNG, GIF or BMP picture");
+    }
+    Ok(bytes)
 }
 
 /// `response_format` as Basalt's `grammar` object. `think: false`: the answer
@@ -227,6 +291,15 @@ impl ApiError {
         ApiError::new(StatusCode::BAD_REQUEST, "invalid_request_error", message)
     }
 
+    /// A body that is not the JSON asked for, or is too large.
+    pub fn unread(rejection: &JsonRejection) -> ApiError {
+        let status = match rejection.status() {
+            status @ (StatusCode::PAYLOAD_TOO_LARGE | StatusCode::UNSUPPORTED_MEDIA_TYPE) => status,
+            _ => StatusCode::BAD_REQUEST,
+        };
+        ApiError::new(status, "invalid_request_error", rejection.body_text())
+    }
+
     pub fn field(param: &'static str, why: &str) -> ApiError {
         ApiError { param: Some(param), ..ApiError::invalid(format!("{param}: {why}")) }
     }
@@ -256,6 +329,16 @@ impl ApiError {
             },
             Failure::Refused(message) => ApiError::invalid(message),
             Failure::Engine(message) => ApiError::new(StatusCode::BAD_GATEWAY, "server_error", message),
+            Failure::Unloaded => ApiError::busy("the model was unloaded", 1),
+        }
+    }
+
+    /// An order the engine did not carry out. Its refusal is no fault of the
+    /// request: the same one may pass when the machine has more room.
+    pub fn refused(failure: Failure) -> ApiError {
+        match failure {
+            Failure::Refused(message) => ApiError::new(StatusCode::CONFLICT, "server_error", message),
+            other => ApiError::failed(other),
         }
     }
 
@@ -284,14 +367,34 @@ mod tests {
     use super::*;
 
     fn check(body: Value) -> Result<Asked, ApiError> {
-        let defaults = SamplingDefaults { temperature: Some(0.7), top_p: Some(0.8), top_k: Some(20), min_p: None };
-        serde_json::from_value::<ChatRequest>(body).unwrap().check(defaults, true)
+        let sampling = SamplingDefaults { temperature: Some(0.7), top_p: Some(0.8), top_k: Some(20), min_p: None };
+        let can = Abilities { sampling, grammar: true, tokenizer: None };
+        serde_json::from_value::<ChatRequest>(body).unwrap().check(&can)
     }
 
     fn with(field: &str, value: Value) -> Value {
         let mut body = json!({"messages": [{"role": "user", "content": "hi"}]});
         body[field] = value;
         body
+    }
+
+    fn image(url: &str) -> Value {
+        json!({"type": "image_url", "image_url": {"url": url, "detail": "auto"}})
+    }
+
+    #[test]
+    fn a_picture_is_taken_from_the_request_itself_and_nowhere_else() {
+        assert_eq!(picture("data:image/png;base64,iVBORw0KGgo=").unwrap(), b"\x89PNG\r\n\x1a\n");
+        for url in [
+            "http://127.0.0.1/a.png",
+            "file:///etc/passwd",
+            "/etc/passwd",
+            "data:image/png,raw",
+            "data:image/png;base64,не base64",
+            "data:image/webp;base64,UklGRg==",
+        ] {
+            assert!(picture(url).is_err(), "{url}");
+        }
     }
 
     #[test]
@@ -311,7 +414,10 @@ mod tests {
             ("response_format", json!({"type": "json_schema", "json_schema": {}})),
             ("messages", json!([])),
             ("messages", json!([{"role": "tool", "content": "4"}])),
-            ("messages", json!([{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:"}}]}])),
+            ("messages", json!([{"role": "user", "content": [{"type": "input_audio"}]}])),
+            ("messages", json!([{"role": "system", "content": [image("data:image/png;base64,iVBORw0KGgo=")]}])),
+            // Sound, and the engine under test reads no pictures.
+            ("messages", json!([{"role": "user", "content": [image("data:image/png;base64,iVBORw0KGgo=")]}])),
         ] {
             let error = check(with(field, value.clone())).err().unwrap_or_else(|| panic!("{field} {value} was taken"));
             assert_eq!(error.param, Some(field), "{value}");
