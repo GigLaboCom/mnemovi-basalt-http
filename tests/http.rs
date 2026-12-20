@@ -120,6 +120,7 @@ fn command(dir: &Path, options: &[&str], engine_env: &[(&str, &str)]) -> Command
         .env("BASALT_HTTP_BIND", "127.0.0.1:0")
         .env("RUST_LOG", "info")
         .env("NO_COLOR", "1")
+        .stdin(Stdio::piped())
         .stderr(Stdio::piped());
     command
 }
@@ -545,6 +546,22 @@ async fn sigterm_ends_a_running_answer_the_engine_and_the_server() {
     .await;
     assert_eq!(status.unwrap().code(), Some(0));
     assert_eq!(server.sent().last().map(String::as_str), Some("QUIT"));
+}
+
+#[tokio::test]
+async fn a_closed_standard_input_ends_the_engine_and_the_server_if_asked_to() {
+    for (name, options, ends) in [("stdin-held", &["--until-stdin-closes"][..], true), ("stdin-free", &[], false)] {
+        let mut server = Server::ready(name, options).await;
+        server.child.stdin.take(); // closes it
+        if ends {
+            until(async || server.child.try_wait().unwrap().is_some()).await;
+            assert!(server.child.wait().unwrap().success());
+            assert_eq!(server.sent().last().map(String::as_str), Some("QUIT"));
+        } else {
+            assert_eq!(server.ask(user("hello")).await.0, StatusCode::OK);
+            assert!(server.child.try_wait().unwrap().is_none());
+        }
+    }
 }
 
 #[test]

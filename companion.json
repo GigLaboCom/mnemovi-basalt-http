@@ -1,0 +1,104 @@
+{
+  "schema": 1,
+  "kind": "mnemovi-companion",
+  "name": "basalt-http",
+  "runs": {
+    "card": {
+      "compute": 12,
+      "driver": 580,
+      "vram_mib": 11000,
+      "ram_mib": 24000
+    },
+    "engine": {
+      "name": "Basalt",
+      "version": "0.10.0",
+      "licence": "MIT",
+      "page": "https://github.com/jesdga95/basalt",
+      "files": [
+        {
+          "platform": "linux-arm64",
+          "url": "https://github.com/jesdga95/basalt/releases/download/v0.10.0/basalt-v0.10.0-linux-arm64.tar.gz",
+          "size": 100219145,
+          "sha256": "990e5b1fca0d971cc3c59ab9aca50104a191e9641bcc100cc43fb10123e541f7",
+          "path": "basalt-v0.10.0-linux-arm64/bin/basalt"
+        },
+        {
+          "platform": "linux-x64",
+          "url": "https://github.com/jesdga95/basalt/releases/download/v0.10.0/basalt-v0.10.0-linux-x64.tar.gz",
+          "size": 102612356,
+          "sha256": "9770620da927d1cb6e6d3e0a5235f04f3cd12d49457ae837060ded0833251392",
+          "path": "basalt-v0.10.0-linux-x64/bin/basalt"
+        },
+        {
+          "platform": "windows-arm64",
+          "url": "https://github.com/jesdga95/basalt/releases/download/v0.10.0/basalt-v0.10.0-windows-arm64.zip",
+          "size": 97051989,
+          "sha256": "3dd3399f8b31f5cc1193cab0d4f76a9eb32951583da9b654ccdc639f75c884ee",
+          "path": "basalt-v0.10.0-windows-arm64/bin/basalt.exe"
+        },
+        {
+          "platform": "windows-x64",
+          "url": "https://github.com/jesdga95/basalt/releases/download/v0.10.0/basalt-v0.10.0-windows-x64.zip",
+          "size": 98286673,
+          "sha256": "4b73a23ae413702caa71bf60c27fcbc089a5cdb1756b135b4dc9d1ab848a19b6",
+          "path": "basalt-v0.10.0-windows-x64/bin/basalt.exe"
+        }
+      ]
+    },
+    "library": {
+      "name": "NVIDIA cuBLAS",
+      "version": "13",
+      "licence": "NVIDIA CUDA Toolkit EULA",
+      "page": "https://docs.nvidia.com/cuda/eula/index.html",
+      "files": [
+        {
+          "platform": "linux-arm64",
+          "url": "https://files.pythonhosted.org/packages/d0/48/8571e55aaabbd112f06a39a71fbc3abf0b8a0d450921816a13a6d5e8fa0b/nvidia_cublas-13.4.0.1-py3-none-manylinux_2_27_aarch64.whl",
+          "size": 513051304,
+          "sha256": "705d7d214fbb20f134415ecadc488abf74f444c155a6555dec5687404afb18a9",
+          "path": "nvidia/cu13/lib"
+        },
+        {
+          "platform": "linux-x64",
+          "url": "https://files.pythonhosted.org/packages/3d/ec/c9b2998aebe3149dee2769e501257e048c8701de51263925f4dff76ddedc/nvidia_cublas-13.4.0.1-py3-none-manylinux_2_27_x86_64.whl",
+          "size": 404872465,
+          "sha256": "53bf22e2ccbf644db74b6cc21cea7f5efb1a52aa64515438b430abbd05af4106",
+          "path": "nvidia/cu13/lib"
+        },
+        {
+          "platform": "windows-arm64",
+          "url": "https://files.pythonhosted.org/packages/e6/1c/758b2fd238664ca03d642641fd3da125a9353887df6dad58bb89d887019c/nvidia_cublas-13.11.0.59-py3-none-win_arm64.whl",
+          "size": 220949031,
+          "sha256": "8ad000cdd61a781e3af1a3ec4d3521dc1815728f0fecbe8d29d4e34b629fba9f",
+          "path": "nvidia/cu13/bin/arm64"
+        },
+        {
+          "platform": "windows-x64",
+          "url": "https://files.pythonhosted.org/packages/d6/97/a7ac03495c1ca3c250f12f094dec46e945e38c06f24f3b11c168894a37d1/nvidia_cublas-13.4.0.1-py3-none-win_amd64.whl",
+          "size": 388919782,
+          "sha256": "37a142e2643c928f498f12f4f61c2ecd1c6c6c9608e16f6a4d45ec8d5d057733",
+          "path": "nvidia/cu13/bin/x86_64"
+        }
+      ]
+    },
+    "model": {
+      "name": "Qwen4-35B-A3B",
+      "licence": "Apache-2.0",
+      "page": "https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt",
+      "url": "https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt/resolve/e986e975935d96b01f491dd9f9bf4ca9dce112d5/Qwen4-35B-A3B-NVFP4.basalt",
+      "size": 34384266513,
+      "sha256": "09bc931b1a7b8e2544fcc2b9d8c567f72e778fd4b4cbad0d7c21f7a74e3d07c0"
+    },
+    "args": [
+      "--kv",
+      "int8",
+      "--max-context",
+      "32768",
+      "--grammar",
+      "on",
+      "--vision",
+      "--vram-elastic"
+    ],
+    "ready_s": 900
+  }
+}

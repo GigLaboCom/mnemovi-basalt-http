@@ -35,6 +35,9 @@ pub struct Options {
     pub queue_wait: Duration,
     /// Start without the model.
     pub unloaded: bool,
+    /// Stop when standard input closes: a program that starts this one and holds
+    /// the other end is never outlived by it, however it ends.
+    pub until_stdin_closes: bool,
 }
 
 /// The log, on standard error; `RUST_LOG` sets it.
@@ -47,7 +50,7 @@ pub fn log() {
         .init();
 }
 
-/// Serve until SIGTERM or Ctrl+C. `program` is what the server goes by.
+/// Serve until SIGTERM, Ctrl+C or [`Options::until_stdin_closes`]. `program` is what the server goes by.
 ///
 /// # Errors
 /// An address that cannot be listened on, or an engine that does not start
@@ -85,6 +88,16 @@ pub async fn serve(program: &'static str, config: RunConfig, model: Model, optio
         tracing::info!("stopping");
         signalled.cancel();
     });
+    if options.until_stdin_closes {
+        let closed = shutdown.clone();
+        // A thread of its own: a read of standard input cannot be given up, and
+        // the runtime would wait for it at the end.
+        std::thread::spawn(move || {
+            let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+            tracing::info!("stopping: standard input is closed");
+            closed.cancel();
+        });
+    }
     let engine = tokio::spawn({
         let shutdown = shutdown.clone();
         async move {

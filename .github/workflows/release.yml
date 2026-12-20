@@ -1,5 +1,5 @@
 # The binaries. A tag vX.Y.Z builds them, checks them and leaves a draft release;
-# a person publishes it. By hand (workflow_dispatch) the files stay with the run.
+# a person signs its release.json, on the machine that keeps the key, and publishes it. By hand (workflow_dispatch) the files stay with the run.
 #
 # File names hold no version, so that the newest are always at
 # https://github.com/GigLaboCom/mnemovi-basalt-http/releases/latest/download/<file>
@@ -101,10 +101,13 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           merge-multiple: true
-      - name: Archives and their sums
+      - name: Archives, their sums and release.json
         run: |
           mkdir release
           for tar in "$NAME"-*.tar; do
@@ -116,9 +119,10 @@ jobs:
               *) tar -czf "release/$folder.tar.gz" --owner=0 --group=0 "$folder" ;;
             esac
           done
-          cd release
-          sha256sum -- * | tee "$RUNNER_TEMP/SHA256SUMS"
-          mv "$RUNNER_TEMP/SHA256SUMS" .
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
+          scripts/release-json.sh "$version" release "$NAME" | tee "$RUNNER_TEMP/release.json"
+          (cd release && sha256sum -- *) | tee "$RUNNER_TEMP/SHA256SUMS"
+          mv "$RUNNER_TEMP/release.json" "$RUNNER_TEMP/SHA256SUMS" release/
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release

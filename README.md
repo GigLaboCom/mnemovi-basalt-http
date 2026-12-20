@@ -34,6 +34,12 @@ tar -xzf basalt-http-linux-x64.tar.gz
 shows that the file was built here, from which commit. The Windows programs are
 not signed, so SmartScreen asks before the first start.
 
+`release.json` names the release's files with their sizes and sums, and the
+engine, the library and the model it was tried with (`companion.json`), for a
+program that installs them all. MnemoVi does, and takes only one signed with a
+key that it knows: Ed25519 over the JSON without `signatures`, in the canonical
+form of RFC 8785, as its plugins are signed.
+
 ## Run
 
 ```sh
@@ -76,6 +82,7 @@ Basalt 0.10.0, RTX 5070 Ti 16 GB).
 | `--queue` | `BASALT_HTTP_QUEUE` | 16 | requests that may wait |
 | `--queue-wait` | `BASALT_HTTP_QUEUE_WAIT` | 120 | seconds one may wait |
 | `--unloaded` | `BASALT_HTTP_UNLOADED` | off | start without the model |
+| `--until-stdin-closes` | | off | stop when standard input closes, for a program that starts this one |
 
 `RUST_LOG` sets the log (`info`). A request is logged by its sizes and
 times, never by its text.
@@ -186,8 +193,8 @@ cargo fmt --check
 ```
 
 A tag `vX.Y.Z` that is the version in `Cargo.toml` builds the release
-(`.github/workflows/release.yml`) and leaves it as a draft, which a person
-publishes.
+(`.github/workflows/release.yml`) and leaves it as a draft, whose `release.json`
+a person signs before publishing it.
 
 ## Licence
 
