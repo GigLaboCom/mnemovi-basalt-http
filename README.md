@@ -10,11 +10,34 @@ not a project of Basalt's authors.
 client ──HTTP──▶ basalt-http ──stdin/stdout──▶ basalt --serve ──▶ GPU
 ```
 
+## Get it
+
+| | |
+|---|---|
+| Linux, x86-64 | [basalt-http-linux-x64.tar.gz](https://github.com/GigLaboCom/mnemovi-basalt-http/releases/latest/download/basalt-http-linux-x64.tar.gz) |
+| Linux, ARM64 | [basalt-http-linux-arm64.tar.gz](https://github.com/GigLaboCom/mnemovi-basalt-http/releases/latest/download/basalt-http-linux-arm64.tar.gz) |
+| Windows, x86-64 | [basalt-http-windows-x64.zip](https://github.com/GigLaboCom/mnemovi-basalt-http/releases/latest/download/basalt-http-windows-x64.zip) |
+| Windows, ARM64 | [basalt-http-windows-arm64.zip](https://github.com/GigLaboCom/mnemovi-basalt-http/releases/latest/download/basalt-http-windows-arm64.zip) |
+
+One program, nothing to install beside it. The engine comes from
+[Basalt's releases](https://github.com/jesdga95/basalt/releases), and the model
+apart from both.
+
+```sh
+curl -LO https://github.com/GigLaboCom/mnemovi-basalt-http/releases/latest/download/basalt-http-linux-x64.tar.gz
+curl -LO https://github.com/GigLaboCom/mnemovi-basalt-http/releases/latest/download/SHA256SUMS
+sha256sum --check --ignore-missing SHA256SUMS
+tar -xzf basalt-http-linux-x64.tar.gz
+```
+
+`gh attestation verify basalt-http-linux-x64.tar.gz --repo GigLaboCom/mnemovi-basalt-http`
+shows that the file was built here, from which commit. The Windows programs are
+not signed, so SmartScreen asks before the first start.
+
 ## Run
 
 ```sh
-cargo build --release
-target/release/basalt-http --config basalt.run.json     # http://127.0.0.1:8089/v1
+basalt-http --config basalt.run.json     # http://127.0.0.1:8089/v1
 ```
 
 The configuration is a Basalt run configuration:
@@ -155,11 +178,16 @@ tokenizer, and `src/tokenizer.rs` is held to it id for id
 with a fake engine: no GPU, no model.
 
 ```sh
+cargo build --release   # target/release/basalt-http
 cargo test
 BASALT_HTTP_TEST_MODEL=/models/Qwen4-35B-A3B-NVFP4.basalt cargo test -- --ignored   # the tokenizer; no GPU
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ```
+
+A tag `vX.Y.Z` that is the version in `Cargo.toml` builds the release
+(`.github/workflows/release.yml`) and leaves it as a draft, which a person
+publishes.
 
 ## Licence
 
