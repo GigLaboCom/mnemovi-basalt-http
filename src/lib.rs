@@ -26,7 +26,7 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
 pub use config::RunConfig;
-pub use model::{Files, Model, SamplingDefaults};
+pub use model::{Detokenizer, Files, Model, SamplingDefaults};
 
 pub struct Options {
     /// Where to listen. Any address but loopback needs a key.

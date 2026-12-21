@@ -272,10 +272,26 @@ tokenizer, and `src/tokenizer.rs` is held to it id for id
 (`scripts/token-fixtures.py`). `tests/http.rs` runs the real program over HTTP
 with a fake engine: no GPU, no model.
 
+A model whose files do not fit together is refused at start, whether or not
+the server tokenizes: a section of a `.basalt` file whose sha256 is not the
+one its header gives, a `token_type.json` of another length than `vocab.json`,
+ids that are not each of `0..` its length once, a `merges.txt` line that is not
+two tokens or repeats a pair, a pre-tokenizer or a normalizer this build does
+not have.
+
+`scripts/corpus-check.py` holds the tokenizer to both engines' reference
+tokenizers id for id, over every token of a vocabulary and then a corpus of a
+million tokens and more that its seed makes, through
+`examples/tokenize_pipe.rs`; that also times one piece with no white space of
+10 KiB, 100 KiB and 1 MiB (`--bench`), where the time must not grow with the
+square of the length.
+
 ```sh
 cargo build --release   # target/release/basalt-http
 cargo test
 BASALT_HTTP_TEST_MODEL=/models/Qwen4-35B-A3B-NVFP4.basalt cargo test -- --ignored   # the tokenizer; no GPU
+cargo run --release --example tokenize_pipe -- /models/Qwen4-35B-A3B-NVFP4.basalt --bench
+python3 scripts/corpus-check.py /path/to/basalt-0.10.0 /path/to/Strata /path/to/pack/tokenizer   # needs `regex`
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ```
