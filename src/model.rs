@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use anyhow::{ensure, Context, Result};
 
-use crate::tokenizer::Tokenizer;
+use crate::tokenizer::{Summary, Tokenizer};
 
 /// GGUF token types: a control token is never text, a user-defined one is its
 /// own spelling.
@@ -27,14 +27,16 @@ pub struct Model {
 
 impl Model {
     /// # Errors
-    /// Files that do not fit together, or a tokenizer this build does not have.
+    /// Files that do not fit together, or a tokenizer this build does not
+    /// have, whether or not the server itself tokenizes.
     pub fn new(files: &Files, sampling: SamplingDefaults, text: bool, vision: bool) -> Result<Model> {
         let vocab: HashMap<String, u32> = serde_json::from_slice(&files.vocab).context("vocab.json does not read")?;
         let types: Vec<u64> = serde_json::from_slice(&files.types).context("token_type.json does not read")?;
+        let summary: Summary = serde_json::from_slice(&files.summary).context("tokenizer.json does not read")?;
+        summary.check()?;
         let vocabulary = Vocabulary::new(&vocab, &types)?;
         let tokenizer = if vision || !text {
             let merges = std::str::from_utf8(&files.merges).context("merges.txt is not UTF-8")?;
-            let summary = serde_json::from_slice(&files.summary).context("tokenizer.json does not read")?;
             Some(Tokenizer::new(vocab, &types, merges, &summary)?)
         } else {
             None
@@ -72,6 +74,14 @@ pub struct Vocabulary {
 
 impl Vocabulary {
     fn new(vocab: &HashMap<String, u32>, types: &[u64]) -> Result<Vocabulary> {
+        // A short list would leave the last tokens, `<|im_end|>` among them,
+        // ordinary text: read in a message, written out in an answer.
+        ensure!(
+            types.len() == vocab.len(),
+            "token_type.json gives {} types for the {} tokens of vocab.json",
+            types.len(),
+            vocab.len()
+        );
         let mut tokens = vec![None; vocab.len()];
         for (token, id) in vocab {
             let slot = tokens.get_mut(*id as usize).context("a token id outside the vocabulary")?;
@@ -194,5 +204,30 @@ mod tests {
         assert_eq!(vocabulary.bytes(1), b"");
         assert_eq!(vocabulary.bytes(2), b"<think>");
         assert_eq!(vocabulary.bytes(99), b"");
+    }
+
+    /// Basalt reading a prompt of text by itself, no pictures: the server
+    /// builds no tokenizer, and still refuses what is not this model's.
+    #[test]
+    fn summary_and_type_lengths_are_checked_even_without_vision() {
+        let load = |types: &str, summary: &str| {
+            let files = Files {
+                vocab: br#"{"a": 0, "<|im_end|>": 1}"#.to_vec(),
+                types: types.as_bytes().to_vec(),
+                merges: Vec::new(),
+                summary: summary.as_bytes().to_vec(),
+            };
+            Model::new(&files, SamplingDefaults::default(), true, false)
+        };
+        assert!(load("[1, 3]", r#"{"pre": "qwen4"}"#).unwrap().tokenizer.is_none());
+        for (types, summary, why) in [
+            ("[1, 3]", r#"{"pre": "llama3"}"#, "llama3"),
+            ("[1, 3]", r#"{"normalizer": "nfc"}"#, "nfc"),
+            ("[1]", "{}", "token_type.json gives 1 types for the 2 tokens"),
+            ("[1, 3]", "", "tokenizer.json does not read"),
+        ] {
+            let error = load(types, summary).err().expect(summary).to_string();
+            assert!(error.contains(why), "{error}");
+        }
     }
 }

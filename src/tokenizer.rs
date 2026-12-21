@@ -38,69 +38,123 @@ pub struct Summary {
     ignore_merges: bool,
 }
 
+impl Summary {
+    /// The pre-tokenizer's name, when it is one this build splits text by and
+    /// no normalizer is asked for. Checked whether or not the server itself
+    /// tokenizes: a model that says another rule is another model.
+    ///
+    /// # Errors
+    /// A pre-tokenizer or a normalizer this build does not have.
+    pub(crate) fn check(&self) -> Result<&str> {
+        let pre = self.pre.as_deref().unwrap_or("qwen35");
+        ensure!(matches!(pre, "qwen35" | "qwen4"), "the pre-tokenizer {pre:?} is not one this build splits text by");
+        let normalizer = self.normalizer.as_deref().unwrap_or_default();
+        ensure!(normalizer.is_empty(), "the tokenizer asks for a normalizer this build does not have: {normalizer:?}");
+        Ok(pre)
+    }
+}
+
 pub struct Tokenizer {
-    ids: HashMap<String, u32>,
     /// A pair's rank and what it merges into.
     merges: HashMap<(u32, u32), (u32, u32)>,
     byte_ids: [u32; 256],
-    /// A piece that is a token as it stands is that token (`qwen4`).
-    whole: bool,
+    /// The ordinary tokens by the bytes they stand for, where a piece that is
+    /// a token as it stands is that token (`qwen4`); empty otherwise.
+    whole_ids: HashMap<Vec<u8>, u32>,
+    /// Control and user-defined tokens by their spelling.
+    marker_ids: HashMap<String, u32>,
     split: Regex,
-    /// Control and user-defined tokens by their spelling, the longest first.
+    /// The spellings of `marker_ids`, the longest first: what markup is read by.
     markers: Regex,
 }
 
 impl Tokenizer {
     /// # Errors
-    /// A pre-tokenizer or a normalizer this build does not have, a merge of
-    /// tokens the vocabulary does not hold, a byte with no token.
+    /// A pre-tokenizer or a normalizer this build does not have, ids that are
+    /// not `0..` the vocabulary's length each once, a type list of another
+    /// length, a merge line that is not two of the vocabulary's tokens or
+    /// repeats a pair, a byte with no token, no control token.
     pub fn new(ids: HashMap<String, u32>, types: &[u64], merges: &str, summary: &Summary) -> Result<Tokenizer> {
-        let pre = summary.pre.as_deref().unwrap_or("qwen35");
-        ensure!(matches!(pre, "qwen35" | "qwen4"), "the pre-tokenizer {pre:?} is not one this build splits text by");
-        let normalizer = summary.normalizer.as_deref().unwrap_or_default();
-        ensure!(normalizer.is_empty(), "the tokenizer asks for a normalizer this build does not have: {normalizer:?}");
+        let pre = summary.check()?;
+        ensure!(
+            types.len() == ids.len(),
+            "token_type.json gives {} types for the {} tokens of vocab.json",
+            types.len(),
+            ids.len()
+        );
+        let mut seen = vec![false; ids.len()];
+        for &id in ids.values() {
+            let slot =
+                seen.get_mut(id as usize).with_context(|| format!("the token id {id} is outside the vocabulary"))?;
+            ensure!(!std::mem::replace(slot, true), "two tokens share the id {id}");
+        }
 
+        // One pair a line, by rank, as both engines' own readers take them: two
+        // tokens and one space between, each pair once.
         let mut ranked = HashMap::new();
         for (line, merge) in merges.lines().enumerate().filter(|(_, merge)| !merge.is_empty()) {
-            let pair = merge.split_once(' ').and_then(|(left, right)| {
+            let pair = merge.split_once(' ').filter(|(_, right)| !right.contains(' ')).and_then(|(left, right)| {
                 Some((*ids.get(left)?, *ids.get(right)?, *ids.get(&format!("{left}{right}"))?))
             });
             let (left, right, merged) =
                 pair.with_context(|| format!("merge {} is not a pair of the vocabulary's tokens", line + 1))?;
             let rank = u32::try_from(ranked.len())?;
-            ranked.entry((left, right)).or_insert((rank, merged));
+            ensure!(
+                ranked.insert((left, right), (rank, merged)).is_none(),
+                "merge {} repeats an earlier pair",
+                line + 1
+            );
         }
 
+        let alphabet = byte_alphabet();
         let mut byte_ids = [0; 256];
-        for (spelled, byte) in byte_alphabet() {
-            byte_ids[usize::from(byte)] = *ids
+        for (spelled, byte) in &alphabet {
+            byte_ids[usize::from(*byte)] = *ids
                 .get(spelled.encode_utf8(&mut [0; 4]))
                 .with_context(|| format!("the vocabulary has no token for the byte {byte:#04x}"))?;
         }
 
-        let mut markers: Vec<&str> = ids
-            .iter()
-            .filter(|(_, id)| matches!(types.get(**id as usize), Some(&(CONTROL | USER_DEFINED))))
-            .map(|(token, _)| token.as_str())
-            .collect();
-        ensure!(!markers.is_empty(), "the vocabulary names no control tokens");
+        let is_marker = |id: u32| matches!(types.get(id as usize), Some(&(CONTROL | USER_DEFINED)));
+        // A token spelled outside the byte alphabet stands for no bytes a piece
+        // can be, and so is never one as it stands.
+        let whole_ids = if pre == "qwen4" || summary.ignore_merges {
+            ids.iter()
+                .filter(|(_, id)| !is_marker(**id))
+                .filter_map(|(token, id)| {
+                    let bytes = token.chars().map(|c| alphabet.get(&c).copied()).collect::<Option<Vec<u8>>>()?;
+                    Some((bytes, *id))
+                })
+                .collect()
+        } else {
+            HashMap::new()
+        };
+        let marker_ids: HashMap<String, u32> = ids.into_iter().filter(|(_, id)| is_marker(*id)).collect();
+        ensure!(!marker_ids.is_empty(), "the vocabulary names no control tokens");
+        let mut markers: Vec<&str> = marker_ids.keys().map(String::as_str).collect();
         markers.sort_unstable_by_key(|token| std::cmp::Reverse(token.len()));
         let markers: Vec<String> = markers.into_iter().map(regex::escape).collect();
         Ok(Tokenizer {
             merges: ranked,
             byte_ids,
-            whole: pre == "qwen4" || summary.ignore_merges,
+            whole_ids,
             split: Regex::new(QWEN35_SPLIT)?,
             markers: Regex::new(&markers.join("|"))?,
-            ids,
+            marker_ids,
         })
     }
 
     /// The id of a control or user-defined token by its spelling; never of an
     /// ordinary token that happens to be spelled so.
     pub fn marker(&self, spelling: &str) -> Option<u32> {
-        let found = self.markers.find(spelling)?;
-        (found.len() == spelling.len()).then(|| self.ids[spelling])
+        self.marker_ids.get(spelling).copied()
+    }
+
+    /// The ids of `text` that is data from end to end, as a message's own
+    /// words are: no marker is read in it.
+    pub fn data(&self, text: &str) -> Vec<u32> {
+        let mut ids = Vec::with_capacity(text.len() / 3 + 1);
+        self.text(text, &mut ids);
+        ids
     }
 
     /// A prompt as the engine's own tokenizer reads it: each segment on its
@@ -125,7 +179,7 @@ impl Tokenizer {
         let mut at = 0;
         for marker in self.markers.find_iter(text) {
             self.text(&text[at..marker.start()], ids);
-            ids.push(self.ids[marker.as_str()]);
+            ids.push(self.marker_ids[marker.as_str()]);
             at = marker.end();
         }
         self.text(&text[at..], ids);
@@ -133,18 +187,16 @@ impl Tokenizer {
 
     fn text(&self, text: &str, ids: &mut Vec<u32>) {
         for piece in self.pieces(text) {
-            match self.whole.then(|| self.token(piece)).flatten() {
+            match self.token(piece) {
                 Some(id) => ids.push(id),
                 None => self.merge(piece.bytes().map(|byte| self.byte_ids[usize::from(byte)]).collect(), ids),
             }
         }
     }
 
-    /// The ordinary token `piece` is, if it is one.
+    /// The ordinary token `piece` is as it stands, where that counts (`qwen4`).
     fn token(&self, piece: &str) -> Option<u32> {
-        let spelled: String = piece.bytes().map(spell).collect();
-        let id = *self.ids.get(&spelled)?;
-        self.marker(&spelled).is_none().then_some(id)
+        self.whole_ids.get(piece.as_bytes()).copied()
     }
 
     /// The pre-tokenizer's pieces of `text`, in order, covering all of it.
@@ -210,49 +262,74 @@ impl Tokenizer {
     }
 }
 
-/// A byte as the character GPT-2's alphabet writes it with.
-fn spell(byte: u8) -> char {
-    static ALPHABET: std::sync::OnceLock<[char; 256]> = std::sync::OnceLock::new();
-    ALPHABET.get_or_init(|| {
-        let mut alphabet = ['\0'; 256];
-        for (spelled, byte) in byte_alphabet() {
-            alphabet[usize::from(byte)] = spelled;
-        }
-        alphabet
-    })[usize::from(byte)]
-}
-
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use super::*;
 
-    /// The byte alphabet, a few merges, a token no merge makes, and markers.
+    /// A byte as the character GPT-2's alphabet writes it with.
+    fn spell(byte: u8) -> char {
+        static ALPHABET: std::sync::OnceLock<[char; 256]> = std::sync::OnceLock::new();
+        ALPHABET.get_or_init(|| {
+            let mut alphabet = ['\0'; 256];
+            for (spelled, byte) in byte_alphabet() {
+                alphabet[usize::from(byte)] = spelled;
+            }
+            alphabet
+        })[usize::from(byte)]
+    }
+
+    const MERGES: [(&str, &str); 11] = [
+        ("Ġ", "w"),
+        ("o", "r"),
+        ("Ġw", "or"),
+        ("l", "d"),
+        ("Ġwor", "ld"),
+        ("H", "e"),
+        ("l", "l"),
+        ("He", "ll"),
+        ("Hell", "o"),
+        ("a", "a"),
+        ("aa", "a"),
+    ];
+
+    /// `@@` and `§§` are each one piece to the pre-tokenizer.
+    const MARKERS: [(&str, u64); 5] = [
+        ("<|im_end|>", CONTROL),
+        ("<|im_end|>+", CONTROL),
+        ("<think>", USER_DEFINED),
+        ("@@", CONTROL),
+        ("§§", USER_DEFINED),
+    ];
+
+    /// The byte alphabet (a byte's id is the byte), a few merges, a token no
+    /// merge makes, and markers, with their types; an id is a place in this.
+    fn tokens() -> Vec<(String, u64)> {
+        let mut tokens: Vec<(String, u64)> = (0..=255).map(|byte| (spell(byte).to_string(), 1)).collect();
+        tokens.extend(MERGES.iter().map(|(left, right)| (format!("{left}{right}"), 1)));
+        tokens.push(("xyz".to_owned(), 1));
+        tokens.extend(MARKERS.iter().map(|(marker, kind)| ((*marker).to_owned(), *kind)));
+        tokens
+    }
+
+    fn id(token: &str) -> u32 {
+        u32::try_from(tokens().iter().position(|(spelled, _)| spelled == token).unwrap()).unwrap()
+    }
+
+    fn vocabulary(tokens: Vec<(String, u64)>) -> (HashMap<String, u32>, Vec<u64>) {
+        let types = tokens.iter().map(|(_, kind)| *kind).collect();
+        (tokens.into_iter().map(|(token, _)| token).zip(0..).collect(), types)
+    }
+
+    fn qwen(pre: &str) -> Summary {
+        Summary { pre: Some(pre.to_owned()), ..Summary::default() }
+    }
+
     fn tiny(pre: &str) -> Tokenizer {
-        let merges = [
-            ("Ġ", "w"),
-            ("o", "r"),
-            ("Ġw", "or"),
-            ("l", "d"),
-            ("Ġwor", "ld"),
-            ("H", "e"),
-            ("l", "l"),
-            ("He", "ll"),
-            ("Hell", "o"),
-            ("a", "a"),
-            ("aa", "a"),
-        ];
-        let mut tokens: Vec<String> = (0..=255).map(|byte| spell(byte).to_string()).collect();
-        tokens.extend(merges.iter().map(|(left, right)| format!("{left}{right}")));
-        tokens.push("xyz".to_owned());
-        let mut types = vec![1; tokens.len()];
-        for (marker, kind) in [("<|im_end|>", CONTROL), ("<|im_end|>+", CONTROL), ("<think>", USER_DEFINED)] {
-            tokens.push(marker.to_owned());
-            types.push(kind);
-        }
-        let ids = tokens.into_iter().zip(0..).collect();
-        let merges: String = merges.iter().map(|(left, right)| format!("{left} {right}\n")).collect();
-        let summary = Summary { pre: Some(pre.to_owned()), ..Summary::default() };
-        Tokenizer::new(ids, &types, &merges, &summary).unwrap()
+        let (ids, types) = vocabulary(tokens());
+        let merges: String = MERGES.iter().map(|(left, right)| format!("{left} {right}\n")).collect();
+        Tokenizer::new(ids, &types, &merges, &qwen(pre)).unwrap()
     }
 
     fn text(tokenizer: &Tokenizer, text: &str) -> Vec<u32> {
@@ -264,7 +341,6 @@ mod tests {
     #[test]
     fn merges_go_by_rank_not_by_position() {
         let tokenizer = tiny("qwen35");
-        let id = |token: &str| tokenizer.ids[token];
         assert_eq!(text(&tokenizer, "Hello world"), [id("Hello"), id("Ġworld")]);
         assert_eq!(text(&tokenizer, "aaa"), [id("aaa")]);
         // The second pair merges before the first one grows.
@@ -290,9 +366,11 @@ mod tests {
     #[test]
     fn qwen4_takes_a_whole_piece_that_is_a_token() {
         let (qwen35, qwen4) = (tiny("qwen35"), tiny("qwen4"));
-        assert_eq!(text(&qwen4, "xyz"), [qwen4.ids["xyz"]]);
+        assert_eq!(text(&qwen4, "xyz"), [id("xyz")]);
         assert_eq!(text(&qwen35, "xyz").len(), 3);
         assert_eq!(text(&qwen4, "Hello world"), text(&qwen35, "Hello world"));
+        // A token is found by the bytes it stands for, not by how it is spelled.
+        assert_eq!(text(&qwen4, " world"), [id("Ġworld")]);
     }
 
     #[test]
@@ -311,15 +389,94 @@ mod tests {
         assert_eq!(tokenizer.marker("<think>x"), None);
     }
 
+    /// Strata's reference (`strata_tokenizer.py`, `_encode_plain`) takes such
+    /// a piece whole under `qwen4`, marker or not; Basalt's does not, nor this.
+    #[test]
+    fn a_single_piece_marker_stays_bytes_in_data_under_qwen4() {
+        let tokenizer = tiny("qwen4");
+        for marker in ["@@", "§§"] {
+            assert_eq!(tokenizer.pieces(marker), [marker]);
+            let markup = Prompt { text: marker.to_owned(), ..Prompt::default() };
+            assert_eq!(tokenizer.encode(&markup), [tokenizer.marker(marker).unwrap()]);
+            let bytes: Vec<u32> = marker.bytes().map(u32::from).collect();
+            let data = Prompt { text: marker.to_owned(), plain: vec![(0, marker.len())], cuts: Vec::new() };
+            assert_eq!(tokenizer.encode(&data), bytes);
+            assert_eq!(tokenizer.data(marker), bytes);
+        }
+    }
+
     #[test]
     fn another_models_rule_is_refused_by_name() {
         let refused = |summary: Summary, merges: &str| {
             let ids = (0..=255).map(|byte| (spell(byte).to_string(), u32::from(byte))).collect();
-            Tokenizer::new(ids, &[CONTROL], merges, &summary).err().unwrap().to_string()
+            let mut types = vec![1; 256];
+            types[0] = CONTROL;
+            Tokenizer::new(ids, &types, merges, &summary).err().unwrap().to_string()
         };
-        let pre = |pre: &str| Summary { pre: Some(pre.to_owned()), ..Summary::default() };
-        assert!(refused(pre("llama3"), "").contains("llama3"));
-        assert!(refused(Summary { normalizer: Some("nfc".to_owned()), ..pre("qwen4") }, "").contains("nfc"));
-        assert!(refused(pre("qwen4"), "a b\n").contains("merge 1"));
+        assert!(refused(qwen("llama3"), "").contains("llama3"));
+        assert!(refused(Summary { normalizer: Some("nfc".to_owned()), ..qwen("qwen4") }, "").contains("nfc"));
+        assert!(refused(qwen("qwen4"), "a b\n").contains("merge 1"));
+    }
+
+    #[test]
+    fn broken_vocabularies_and_duplicate_merges_are_refused() {
+        let refused = |ids: HashMap<String, u32>, types: &[u64], merges: &str| {
+            Tokenizer::new(ids, types, merges, &qwen("qwen4")).err().expect("refused").to_string()
+        };
+        let (ids, types) = vocabulary(tokens());
+        assert!(Tokenizer::new(ids.clone(), &types, "H e\nl l\n", &qwen("qwen4")).is_ok());
+
+        assert!(refused(ids.clone(), &types[1..], "").contains("token_type.json gives"));
+        let mut outside = ids.clone();
+        outside.insert("xyz".to_owned(), 9999);
+        assert!(refused(outside, &types, "").contains("outside"));
+        let mut shared = ids.clone();
+        shared.insert("xyz".to_owned(), 0);
+        assert!(refused(shared, &types, "").contains("share the id 0"));
+
+        for merges in ["H\n", "H e l\n", "H  e\n", " He\n", "H e\nl l\nH\n"] {
+            let line = merges.lines().count();
+            assert!(
+                refused(ids.clone(), &types, merges).contains(&format!("merge {line} is not a pair")),
+                "{merges:?}"
+            );
+        }
+        assert!(refused(ids.clone(), &types, "H e\nl l\nH e\n").contains("merge 3 repeats"));
+
+        let mut no_byte = tokens();
+        no_byte[0].0 = "zz".to_owned();
+        let (no_byte, types) = vocabulary(no_byte);
+        assert!(refused(no_byte, &types, "").contains("byte 0x00"));
+        let (ids, types) = vocabulary(tokens().into_iter().map(|(token, _)| (token, 1)).collect());
+        assert!(refused(ids, &types, "").contains("no control tokens"));
+    }
+
+    #[test]
+    fn long_spaceless_piece_scales_subquadratically() {
+        // a, aa, aaaa, … 1024 a's: a long run is merged level by level.
+        let mut tokens: Vec<(String, u64)> = (0..=255).map(|byte| (spell(byte).to_string(), 1)).collect();
+        let mut merges = String::new();
+        for level in 0..10 {
+            let half = "a".repeat(1 << level);
+            merges.push_str(&format!("{half} {half}\n"));
+            tokens.push((half.repeat(2), 1));
+        }
+        tokens.push(("<|im_end|>".to_owned(), CONTROL));
+        let top = u32::try_from(tokens.len() - 2).unwrap();
+        let (ids, types) = vocabulary(tokens);
+        let tokenizer = Tokenizer::new(ids, &types, &merges, &qwen("qwen35")).unwrap();
+        let fastest = |kib: usize, runs: usize| {
+            let text = "a".repeat(kib << 10);
+            let took = (0..runs).map(|_| {
+                let start = Instant::now();
+                let ids = tokenizer.data(&text);
+                let took = start.elapsed();
+                assert_eq!(ids, vec![top; kib]);
+                took
+            });
+            took.min().unwrap()
+        };
+        let (small, large) = (fastest(10, 5), fastest(100, 3));
+        assert!(large < small * 35, "10 KiB in {small:?}, 100 KiB in {large:?}");
     }
 }

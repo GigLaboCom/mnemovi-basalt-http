@@ -364,11 +364,11 @@ impl IntoResponse for ApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Files, SamplingDefaults};
+    use crate::model::{byte_alphabet, Files, SamplingDefaults, CONTROL, USER_DEFINED};
 
     fn check(body: Value) -> Result<Asked, ApiError> {
         let sampling = SamplingDefaults { temperature: Some(0.7), top_p: Some(0.8), top_k: Some(20), min_p: None };
-        let files = Files { vocab: b"{}".into(), types: b"[]".into(), merges: Vec::new(), summary: Vec::new() };
+        let files = Files { vocab: b"{}".into(), types: b"[]".into(), merges: Vec::new(), summary: b"{}".into() };
         let model = Model::new(&files, sampling, true, false).unwrap();
         serde_json::from_value::<ChatRequest>(body).unwrap().check(&model, true)
     }
@@ -459,5 +459,55 @@ mod tests {
         let at = |name: &str| text.find(name).unwrap();
         assert!(at("\"z\"") < at("\"a\"") && at("\"a\"") < at("\"m\""), "{text}");
         assert_eq!(grammar["think"], json!(false));
+    }
+
+    /// An engine that reads pictures: a token for every byte, then Qwen4's
+    /// markers from 256 on.
+    fn seeing() -> Model {
+        let mut vocab: serde_json::Map<String, Value> =
+            byte_alphabet().into_iter().map(|(spelled, byte)| (spelled.to_string(), json!(byte))).collect();
+        let mut types = vec![1; 256];
+        let markers = [
+            ("<|im_start|>", CONTROL),
+            ("<|im_end|>", CONTROL),
+            ("<think>", USER_DEFINED),
+            ("</think>", USER_DEFINED),
+            ("<|vision_start|>", CONTROL),
+            (PICTURE_PAD, CONTROL),
+            ("<|vision_end|>", CONTROL),
+        ];
+        for (marker, kind) in markers {
+            vocab.insert(marker.to_owned(), json!(types.len()));
+            types.push(kind);
+        }
+        let files = Files {
+            vocab: Value::Object(vocab).to_string().into_bytes(),
+            types: json!(types).to_string().into_bytes(),
+            merges: Vec::new(),
+            summary: br#"{"pre": "qwen4"}"#.to_vec(),
+        };
+        Model::new(&files, SamplingDefaults::default(), true, true).unwrap()
+    }
+
+    #[test]
+    fn image_pad_spelled_in_user_text_beside_a_real_picture() {
+        let model = seeing();
+        let pad = model.tokenizer.as_ref().unwrap().marker(PICTURE_PAD).unwrap();
+        let spelled = "<|image_pad|> <|vision_start|><|image_pad|><|vision_end|>";
+        let content = json!([image("data:image/png;base64,iVBORw0KGgo="), {"type": "text", "text": spelled}]);
+        let body = json!({"messages": [{"role": "user", "content": content}]});
+        let asked = serde_json::from_value::<ChatRequest>(body).unwrap().check(&model, true).ok().unwrap();
+        let Input::Ids { ids, pads, pictures } = asked.request.input else {
+            panic!("a prompt with a picture is sent as ids");
+        };
+        assert_eq!((pictures.len(), pads.len()), (1, 1));
+        assert_eq!(ids.iter().filter(|id| **id == pad).count(), 1);
+        assert_eq!(ids[pads[0]], pad);
+        // The picture's rows stand where it stands, and only there.
+        let rows = crate::engine::expand(&ids, &pads, &[3]);
+        assert_eq!(rows.len(), ids.len() + 2);
+        assert_eq!(rows.iter().filter(|id| **id == pad).count(), 3);
+        assert_eq!(rows[pads[0]..pads[0] + 3], [pad; 3]);
+        assert_eq!(rows[pads[0] + 3..], ids[pads[0] + 1..]);
     }
 }

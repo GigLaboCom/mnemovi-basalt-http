@@ -865,7 +865,7 @@ fn quoted(path: &Path) -> Result<String> {
 }
 
 /// `ids` with the token at each of `pads` written once for every row of its picture.
-fn expand(ids: &[u32], pads: &[usize], rows: &[usize]) -> Vec<u32> {
+pub(crate) fn expand(ids: &[u32], pads: &[usize], rows: &[usize]) -> Vec<u32> {
     let mut all = Vec::with_capacity(ids.len() + rows.iter().sum::<usize>());
     let mut from = 0;
     for (&pad, &rows) in pads.iter().zip(rows) {
