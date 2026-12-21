@@ -226,6 +226,13 @@ impl Tokenizer {
         pieces
     }
 
+    /// The rank of a pair and what it merges into, if it merges.
+    fn ranked(&self, left: u32, right: u32) -> Option<(u32, u32)> {
+        #[cfg(test)]
+        tests::LOOKED_UP.with(|pairs| pairs.set(pairs.get() + 1));
+        self.merges.get(&(left, right)).copied()
+    }
+
     /// Merges the lowest rank first and, of equal ranks, the leftmost: a heap
     /// of pairs over a linked list of symbols, so that a long piece is not
     /// read again after every merge.
@@ -238,7 +245,7 @@ impl Tokenizer {
         let mut heap = BinaryHeap::new();
         let pair = |symbols: &[u32], left: usize, right: usize| {
             let (a, b) = (symbols[left], symbols[right]);
-            self.merges.get(&(a, b)).map(|(rank, merged)| std::cmp::Reverse((*rank, left, a, b, *merged)))
+            self.ranked(a, b).map(|(rank, merged)| std::cmp::Reverse((rank, left, a, b, merged)))
         };
         heap.extend((1..count).filter_map(|right| pair(&symbols, right - 1, right)));
         while let Some(std::cmp::Reverse((_, left, a, b, merged))) = heap.pop() {
@@ -264,9 +271,14 @@ impl Tokenizer {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Instant;
+    use std::cell::Cell;
 
     use super::*;
+
+    thread_local! {
+        /// How many pairs this thread's merges have looked up.
+        pub static LOOKED_UP: Cell<usize> = const { Cell::new(0) };
+    }
 
     /// A byte as the character GPT-2's alphabet writes it with.
     fn spell(byte: u8) -> char {
@@ -451,8 +463,12 @@ mod tests {
         assert!(refused(ids, &types, "").contains("no control tokens"));
     }
 
+    /// The work is counted, not timed: a count is the same on every machine.
+    /// Each pair of the piece is looked up once, and each merge makes at most
+    /// two new ones. Reading the piece again after a merge would look up its
+    /// pairs again: some five hundred times as many for the shortest one here.
     #[test]
-    fn long_spaceless_piece_scales_subquadratically() {
+    fn the_work_on_a_long_piece_grows_with_its_length() {
         // a, aa, aaaa, … 1024 a's: a long run is merged level by level.
         let mut tokens: Vec<(String, u64)> = (0..=255).map(|byte| (spell(byte).to_string(), 1)).collect();
         let mut merges = String::new();
@@ -465,18 +481,12 @@ mod tests {
         let top = u32::try_from(tokens.len() - 2).unwrap();
         let (ids, types) = vocabulary(tokens);
         let tokenizer = Tokenizer::new(ids, &types, &merges, &qwen("qwen35")).unwrap();
-        let fastest = |kib: usize, runs: usize| {
-            let text = "a".repeat(kib << 10);
-            let took = (0..runs).map(|_| {
-                let start = Instant::now();
-                let ids = tokenizer.data(&text);
-                let took = start.elapsed();
-                assert_eq!(ids, vec![top; kib]);
-                took
-            });
-            took.min().unwrap()
-        };
-        let (small, large) = (fastest(10, 5), fastest(100, 3));
-        assert!(large < small * 35, "10 KiB in {small:?}, 100 KiB in {large:?}");
+        for kib in [1, 10, 100] {
+            let length = kib << 10;
+            LOOKED_UP.set(0);
+            assert_eq!(tokenizer.data(&"a".repeat(length)), vec![top; kib]);
+            let pairs = LOOKED_UP.get();
+            assert!((length - 1..3 * length).contains(&pairs), "{length} bytes, {pairs} pairs looked up");
+        }
     }
 }
