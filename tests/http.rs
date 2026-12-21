@@ -9,6 +9,7 @@ use std::time::Duration;
 use base64::prelude::{Engine as _, BASE64_STANDARD};
 use reqwest::{Client, Response, StatusCode};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 /// Long enough for any machine: it ends a test that hangs, and times nothing.
 const PATIENCE: Duration = Duration::from_secs(60);
@@ -126,7 +127,7 @@ fn command(dir: &Path, options: &[&str], engine_env: &[(&str, &str)]) -> Command
 }
 
 /// A Basalt model file of one part: a token for every byte, then the markers
-/// from `<|im_start|>` (256) on.
+/// from `<|im_start|>` (256) on, each section with its sha256.
 fn model_file() -> Vec<u8> {
     let mut vocab = serde_json::Map::new();
     let mut shifted = 255;
@@ -175,6 +176,7 @@ fn model_file() -> Vec<u8> {
         file[entry..entry + name.len()].copy_from_slice(name.as_bytes());
         file[entry + 64..entry + 72].copy_from_slice(&offset.to_le_bytes());
         file[entry + 72..entry + 80].copy_from_slice(&(body.len() as u64).to_le_bytes());
+        file[entry + 80..entry + 112].copy_from_slice(&Sha256::digest(body.as_bytes()));
         file.extend_from_slice(body.as_bytes());
     }
     file

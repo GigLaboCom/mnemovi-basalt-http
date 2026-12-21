@@ -5,7 +5,7 @@
 //! header (`BASALTMF`, version `u32`, sections `u32`, file bytes `u64`, this
 //! part `u8`, further parts `u8`, 6 unused, the pack's id), then 128 bytes a
 //! section (name 64, offset `u64`, bytes `u64`, sha256 32, part `u8`, 15
-//! unused), all within the first 64 KiB.
+//! unused), all within the first 64 KiB. A section read is held to its sha256.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -13,6 +13,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, ensure, Context, Result};
+use sha2::{Digest, Sha256};
 
 use crate::model::{Files, Model, SamplingDefaults};
 
@@ -27,7 +28,8 @@ const SECTION_LIMIT: u64 = 256 << 20;
 /// pictures.
 ///
 /// # Errors
-/// Not a Basalt model file, or one whose chat is not written here.
+/// Not a Basalt model file, a damaged one, or one whose chat is not written
+/// here.
 pub fn read(path: &Path, vision: bool) -> Result<Model> {
     let pack = Pack::open(path)?;
     let Meta { gguf_kv: facts } =
@@ -83,6 +85,7 @@ struct Section {
     part: u8,
     offset: u64,
     bytes: u64,
+    sha256: [u8; 32],
 }
 
 struct Pack {
@@ -103,7 +106,12 @@ impl Pack {
                 let name = entry[..64].split(|byte| *byte == 0).next().unwrap_or_default();
                 (
                     String::from_utf8_lossy(name).into_owned(),
-                    Section { part: entry[112], offset: u64_at(entry, 64), bytes: u64_at(entry, 72) },
+                    Section {
+                        part: entry[112],
+                        offset: u64_at(entry, 64),
+                        bytes: u64_at(entry, 72),
+                        sha256: std::array::from_fn(|i| entry[80 + i]),
+                    },
                 )
             })
             .collect();
@@ -125,6 +133,8 @@ impl Pack {
         let mut bytes = vec![0; section.bytes as usize];
         file.seek(SeekFrom::Start(section.offset))?;
         file.read_exact(&mut bytes)?;
+        let sha256: [u8; 32] = Sha256::digest(&bytes).into();
+        ensure!(sha256 == section.sha256, "the {name} section's sha256 is not the header's: the model file is damaged");
         Ok(bytes)
     }
 }
@@ -188,6 +198,41 @@ mod tests {
             let prompt = Prompt { text, plain, cuts };
             assert_eq!(tokenizer.encode(&prompt), ids, "{}", prompt.text);
         }
+    }
+
+    /// A model file of one part that holds `sections`, each with its sha256.
+    fn model_file(sections: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut file = vec![0; HEADER];
+        file[..8].copy_from_slice(MAGIC);
+        file[8..12].copy_from_slice(&2u32.to_le_bytes());
+        file[12..16].copy_from_slice(&u32::try_from(sections.len()).unwrap().to_le_bytes());
+        for (at, (name, body)) in sections.iter().enumerate() {
+            let entry = HEAD + at * ENTRY;
+            let offset = file.len() as u64;
+            file[entry..entry + name.len()].copy_from_slice(name.as_bytes());
+            file[entry + 64..entry + 72].copy_from_slice(&offset.to_le_bytes());
+            file[entry + 72..entry + 80].copy_from_slice(&(body.len() as u64).to_le_bytes());
+            file[entry + 80..entry + 112].copy_from_slice(&Sha256::digest(body));
+            file.extend_from_slice(body);
+        }
+        file
+    }
+
+    #[test]
+    fn corrupted_section_bytes_fail_sha256_check() {
+        let vocab = br#"{"a": 0}"#;
+        let mut file = model_file(&[("tokenizer/vocab.json", vocab), ("meta", b"{}")]);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.basalt");
+        std::fs::write(&path, &file).unwrap();
+        assert_eq!(Pack::open(&path).unwrap().read("tokenizer/vocab.json").unwrap(), vocab);
+        // A token spelled otherwise: still JSON, and another vocabulary.
+        file[HEADER + 2] = b'b';
+        std::fs::write(&path, &file).unwrap();
+        let pack = Pack::open(&path).unwrap();
+        let error = pack.read("tokenizer/vocab.json").unwrap_err().to_string();
+        assert!(error.contains("the tokenizer/vocab.json section's sha256 is not the header's"), "{error}");
+        assert_eq!(pack.read("meta").unwrap(), b"{}");
     }
 
     #[test]
