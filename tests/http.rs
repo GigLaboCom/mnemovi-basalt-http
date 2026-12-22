@@ -683,3 +683,20 @@ fn a_start_that_cannot_work_is_refused_at_once() {
     let broken = refused("broken", &[], &[("FAKE_BROKEN", "1")]);
     assert!(broken.contains("did not start"), "{broken}");
 }
+
+/// The program that started it has crashed: nobody reads its log any more.
+#[tokio::test]
+async fn a_server_whose_log_nobody_reads_still_ends() {
+    let dir = scratch("log-unread");
+    let mut child = command(&dir, &["--until-stdin-closes"], &[]).spawn().unwrap();
+    let mut log = BufReader::new(child.stderr.take().unwrap());
+    let mut server = Server { child, base: String::new(), dir, client: Client::new() };
+    let mut line = String::new();
+    while !line.contains("listening on ") {
+        line.clear();
+        assert_ne!(log.read_line(&mut line).unwrap(), 0, "the server ended before it listened");
+    }
+    drop(log);
+    drop(server.child.stdin.take());
+    until(async || server.child.try_wait().unwrap().is_some()).await;
+}

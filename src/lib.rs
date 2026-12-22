@@ -54,6 +54,9 @@ pub fn log() {
         .with_target(false)
         .with_writer(std::io::stderr)
         .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
+        // Told on standard error too, which panics where nobody reads it: then
+        // the server would not end with the program that started it.
+        .log_internal_errors(false)
         .init();
 }
 
