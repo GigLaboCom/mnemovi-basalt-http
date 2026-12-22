@@ -1,5 +1,5 @@
 # Which licences a crate inside the program may have (cargo-about, release.yml).
-accepted = ["MIT", "Apache-2.0", "Unicode-3.0", "BSD-3-Clause", "Zlib"]
+accepted = ["MIT", "Apache-2.0", "Unicode-3.0", "BSD-3-Clause", "Zlib", "ISC", "CDLA-Permissive-2.0"]
 targets = ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl", "x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"]
 ignore-dev-dependencies = true
 ignore-build-dependencies = true

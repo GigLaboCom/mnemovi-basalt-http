@@ -3,20 +3,24 @@
 //! ```text
 //! basalt-http --config basalt.run.json [--bind 127.0.0.1:8089]
 //! basalt-http access add anna --file access.json
+//! basalt-http update --check
 //! ```
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::process::ExitCode;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use basalt_http::access::{self, AccessCommand, Net};
-use basalt_http::{pack, serve, Options, RunConfig};
+use basalt_http::{pack, serve, Mode, Options, Program, RunConfig, UpdateCommand};
 use clap::Parser;
 
+pub const PROGRAM: Program = Program { name: "basalt-http", version: env!("CARGO_PKG_VERSION") };
+
 #[derive(Parser)]
-#[command(version, about, subcommand_negates_reqs = true)]
-struct Arguments {
+#[command(about, subcommand_negates_reqs = true)]
+pub struct Arguments {
     #[command(subcommand)]
     command: Option<Command>,
     /// The engine's run configuration: exe, args, cwd, env, model_name.
@@ -49,6 +53,9 @@ struct Arguments {
     /// Stop when standard input closes, for a program that starts this one.
     #[arg(long)]
     until_stdin_closes: bool,
+    /// What to do about a newer version. Nothing with --until-stdin-closes.
+    #[arg(long, env = "BASALT_HTTP_UPDATE", value_enum, default_value_t = Mode::Auto)]
+    update: Mode,
 }
 
 #[derive(clap::Subcommand)]
@@ -56,15 +63,24 @@ enum Command {
     /// Who may use the server: a token for each person, in the file of --access.
     #[command(subcommand)]
     Access(AccessCommand),
+    /// Install a newer version, if there is one.
+    Update(UpdateCommand),
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    let arguments = Arguments::parse();
-    if let Some(Command::Access(command)) = arguments.command {
-        return access::command(command, arguments.bind.port(), &mut std::io::stdout());
+fn main() -> ExitCode {
+    basalt_http::run(PROGRAM, async |arguments| start(PROGRAM, arguments).await)
+}
+
+pub async fn start(program: Program, arguments: Arguments) -> Result<ExitCode> {
+    match arguments.command {
+        Some(Command::Access(command)) => {
+            access::command(command, arguments.bind.port(), &mut std::io::stdout())?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        Some(Command::Update(command)) => return Ok(basalt_http::update(program, command).await),
+        None => {}
     }
-    basalt_http::log();
+    basalt_http::begin(program).await;
     let config = RunConfig::load(&arguments.config.context("--config is needed")?)?;
     let model = pack::read(&config.model_file()?, config.vision())?;
     let options = Options {
@@ -76,6 +92,7 @@ async fn main() -> Result<()> {
         queue_wait: Duration::from_secs(arguments.queue_wait),
         unloaded: arguments.unloaded,
         until_stdin_closes: arguments.until_stdin_closes,
+        update: arguments.update,
     };
-    serve("basalt-http", config, model, options).await
+    serve(program, config, model, options).await
 }

@@ -94,9 +94,53 @@ Basalt 0.10.0, RTX 5070 Ti 16 GB).
 | `--queue-wait`         | `BASALT_HTTP_QUEUE_WAIT` | 120              | seconds one may wait                                                         |
 | `--unloaded`           | `BASALT_HTTP_UNLOADED`   | off              | start without the model                                                      |
 | `--until-stdin-closes` |                          | off              | stop when standard input closes, for a program that starts this one          |
+| `--update`             | `BASALT_HTTP_UPDATE`     | `auto`           | a newer version: `auto`, `notify` or `off`; see [Updates](#updates)          |
 
 `RUST_LOG` sets the log (`info`). A request is logged by its sizes and
 times, never by its text.
+
+## Updates
+
+The server keeps itself up to date. A few minutes after its start and then once
+a day it asks GitHub for this repository's newest `release.json`. The request
+says nothing of the server or the computer, but GitHub sees the address it comes
+from. `--update` says what then happens:
+
+- `auto`: a newer version is fetched and checked at once, and installed in a
+  quiet moment: no request runs or waits and none has for ten minutes, the model
+  is not loading or unloading, and no memory of the card is lent. The engine is
+  ended, the program replaced, and the new version goes on with the same
+  arguments and the model loaded or not, as it was. A load takes its minute.
+- `notify`: it is told of once in the log, and in `/v1/status`.
+- `off`: nobody is asked. So it is with `--until-stdin-closes` too, whatever
+  `--update` says: there the program that started the server sees to it.
+
+A release is taken only if a key built into the program signed it, if it is
+this program's and newer than the one that runs, and if the archive has the size
+and the SHA-256 that were signed. The new program must also start and say its
+version before it is put in place.
+
+The version before stays beside the program as `basalt-http.previous`. It is put
+back if the new one ends before it serves as far as the old one did: it listens,
+and the model is loaded if it was. That version is then not offered again
+(`basalt-http.update.json` remembers it). After an error the new version sees to
+this itself. After a crash the next start does, by systemd or by hand.
+
+`"update": {"version": "0.3.0", "waits_for": "quiet"}` in `/v1/status` is a newer
+version and what it waits for: `download`, `requests`, `engine`, `vram`, `quiet`
+(the ten minutes), or `install` where a person has to do it.
+
+```sh
+basalt-http update --check   # exit code 1: there is a newer version
+basalt-http update           # install it now; restart a running server yourself
+```
+
+`update` ends with 0 when there is nothing newer or it is installed, and with 2
+when it failed or the release was refused.
+
+The program replaces its own file, so the user it runs as must be able to write
+the folder it lies in. Where it cannot, as in `/usr/local/bin`, the server only
+tells, as with `notify`.
 
 ## In a company network
 
@@ -131,6 +175,7 @@ After=network-online.target
 [Service]
 User=basalt
 # BASALT_HTTP_API_KEY=…, an administrator's own key; mode 0600
+# BASALT_HTTP_UPDATE=notify, where the program is not to replace itself
 EnvironmentFile=/etc/mnemovi/basalt-http.env
 ExecStart=/opt/basalt-http/basalt-http --config /opt/basalt-http/basalt.run.json --bind 0.0.0.0:8089 --access /etc/mnemovi/access.json --allow 192.168.1.0/24
 Restart=on-failure
@@ -138,6 +183,12 @@ Restart=on-failure
 [Install]
 WantedBy=multi-user.target
 ```
+
+For updates the folder `/opt/basalt-http` belongs to the service's user, by
+`sudo chown basalt: /opt/basalt-http`, and a unit with `ProtectSystem=` names it
+in `ReadWritePaths=`. The process stays the same through an update, so systemd
+sees no restart. `Restart=on-failure` is what brings the old version back after a
+crash of a new one.
 
 Without HTTPS a token crosses the network in plain text: for HTTPS put Caddy in
 front (`reverse_proxy 127.0.0.1:8089`, with `--bind 127.0.0.1:8089`).
@@ -181,12 +232,12 @@ answer, so the next one starts at once.
 A program that needs the card for a while asks for a part of it, or for all of
 it. Each order is answered when it is done, so the memory is free by then.
 
-|                                         |                                                                                                               |
-| --------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
-| `GET /v1/status`                        | `loaded`, `loading`, `unloading` or `unloaded`; the context; the engine's memory figures after the last order |
-| `POST /v1/vram` `{"reserve_mib": 3500}` | keep that much of the card free; `null` gives back what was lent                                              |
-| `POST /v1/unload` `{}`                  | end the engine                                                                                                |
-| `POST /v1/load` `{}`                    | load the model                                                                                                |
+|                                         |                                                                                                                                     |
+| --------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /v1/status`                        | `loaded`, `loading`, `unloading` or `unloaded`; the context; the engine's memory figures after the last order; the server's version |
+| `POST /v1/vram` `{"reserve_mib": 3500}` | keep that much of the card free; `null` gives back what was lent                                                                    |
+| `POST /v1/unload` `{}`                  | end the engine                                                                                                                      |
+| `POST /v1/load` `{}`                    | load the model                                                                                                                      |
 
 `/v1/status` also names the computer the server runs on, so that an app tells
 "this computer" from another one whatever address it reached the server by:
@@ -247,6 +298,7 @@ A picture 1280 wide and an answer of 70 to 190 tokens took 0.9 to 1.7 s.
 | `src/openai.rs`    | the request checked, errors in OpenAI's shape                                                         |
 | `src/server.rs`    | the routes, the answer whole and streamed                                                             |
 | `src/stop.rs`      | stop sequences                                                                                        |
+| `src/update/`      | the newer version: asked for, checked, put in place, taken back                                       |
 
 The engine tokenizes a prompt of text by itself (`GENT`, Basalt 0.4.1 and
 later); one with a picture it takes only as ids (`GENI`), which is what the
@@ -270,7 +322,8 @@ working directory (`cwd`) instead and named from there.
 `tests/fixtures/tokens.json` is the same prompts by Basalt's own reference
 tokenizer, and `src/tokenizer.rs` is held to it id for id
 (`scripts/token-fixtures.py`). `tests/http.rs` runs the real program over HTTP
-with a fake engine: no GPU, no model.
+with a fake engine: no GPU, no model. `tests/http/update.rs` has it update itself
+from a GitHub on loopback, with releases signed by a key made on the spot.
 
 A model whose files do not fit together is refused at start, whether or not
 the server tokenizes: a section of a `.basalt` file whose sha256 is not the

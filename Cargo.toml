@@ -19,6 +19,13 @@ path = "tests/fake/engine.rs"
 test = false
 doc = false
 
+# basalt-http as a later version of itself, which tests/http/update.rs updates it to.
+[[bin]]
+name = "basalt-http-next"
+path = "tests/fake/next.rs"
+test = false
+doc = false
+
 [dependencies]
 anyhow = "1"
 axum = "0.8"
@@ -29,6 +36,10 @@ gethostname = "1"
 getrandom = "0.4"
 if-addrs = "0.16"
 regex = "1"
+# The update: rustls with ring, whose C compiles for every system released for,
+# and which checks the signatures too.
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 # preserve_order: a JSON schema's properties reach the engine's grammar in the
 # order the client wrote them, which is the order the answer is written in.
@@ -39,10 +50,20 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "net", "
 tokio-util = "0.7"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+
+[target.'cfg(windows)'.dependencies]
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+flate2 = "1"
+
+[target.'cfg(not(windows))'.dependencies]
+flate2 = "1"
+tar = { version = "0.4", default-features = false }
 
 [dev-dependencies]
 futures-util = { version = "0.3", default-features = false, features = ["async-await-macro"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream"] }
+tokio = { version = "1", features = ["test-util"] }
 
 [lints.clippy]
 all = { level = "warn", priority = -1 }
@@ -50,3 +71,16 @@ all = { level = "warn", priority = -1 }
 [profile.release]
 lto = "thin"
 strip = true
+
+# The tests of the update pack, unpack and hash the program itself: without the
+# crates' debug information it is half as large, and these four are quick.
+[profile.dev.package."*"]
+debug = false
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+[profile.dev.package.simd-adler32]
+opt-level = 3
+[profile.dev.package.crc32fast]
+opt-level = 3

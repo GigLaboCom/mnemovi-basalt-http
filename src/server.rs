@@ -28,6 +28,7 @@ use crate::machine::Machine;
 use crate::model::{Detokenizer, Model};
 use crate::openai::{usage, ApiError, ChatRequest};
 use crate::stop::StopWatch;
+use crate::update::{Asking, Program, Watch};
 
 /// When a client is told to come back while the engine loads or is busy.
 const RETRY_AFTER_S: u64 = 10;
@@ -35,7 +36,7 @@ const RETRY_AFTER_S: u64 = 10;
 const BODY_BYTES: usize = 64 << 20;
 
 pub struct Server {
-    pub program: &'static str,
+    pub program: Program,
     pub engine: Handle,
     pub model: Model,
     /// An answer can be held to a JSON schema.
@@ -49,6 +50,8 @@ pub struct Server {
     pub requests: AtomicU64,
     /// The computer it runs on, for an app to tell it from another one.
     pub machine: Machine,
+    /// A newer version, and what its install waits for.
+    pub update: Arc<Watch>,
 }
 
 pub fn router(server: Arc<Server>) -> Router {
@@ -118,7 +121,15 @@ async fn health(Shared(server): Shared<Arc<Server>>) -> Response {
 
 async fn status(Shared(server): Shared<Arc<Server>>) -> Json<Value> {
     let state = server.engine.state.borrow().clone();
-    let mut status = json!({"model": server.name, "vision": server.model.vision, "machine": server.machine.json()});
+    let mut status = json!({
+        "version": server.program.version,
+        "model": server.name,
+        "vision": server.model.vision,
+        "machine": server.machine.json(),
+    });
+    if let Some(update) = server.update.json() {
+        status["update"] = update;
+    }
     match state {
         State::Ready { context, memory } => {
             status["status"] = json!("loaded");
@@ -181,16 +192,19 @@ fn read<T>(body: Body<T>) -> Result<T, ApiError> {
 }
 
 async fn load(Shared(server): Shared<Arc<Server>>, _: Order) -> Result<Json<Value>, ApiError> {
+    let _asking = server.update.ask();
     let memory = server.engine.load().await.map_err(ApiError::refused)?;
     Ok(Json(json!({"status": "loaded", "vram": memory})))
 }
 
 async fn unload(Shared(server): Shared<Arc<Server>>, _: Order) -> Result<Json<Value>, ApiError> {
+    let _asking = server.update.ask();
     server.engine.unload().await.map_err(ApiError::refused)?;
     Ok(Json(json!({"status": "unloaded"})))
 }
 
 async fn vram(Shared(server): Shared<Arc<Server>>, body: Body<Reserve>) -> Result<Json<Value>, ApiError> {
+    let _asking = server.update.ask();
     let mib = read(body)?.reserve_mib;
     Ok(Json(match server.engine.reserve(mib).await.map_err(ApiError::refused)? {
         Some(memory) => json!({"status": "ok", "vram": memory}),
@@ -202,11 +216,12 @@ async fn vram(Shared(server): Shared<Arc<Server>>, body: Body<Reserve>) -> Resul
 async fn models(Shared(server): Shared<Arc<Server>>) -> Json<Value> {
     Json(json!({
         "object": "list",
-        "data": [{"id": server.name, "object": "model", "created": 0, "owned_by": server.program}],
+        "data": [{"id": server.name, "object": "model", "created": 0, "owned_by": server.program.name}],
     }))
 }
 
 async fn chat(Shared(server): Shared<Arc<Server>>, body: Body<ChatRequest>) -> Result<Response, ApiError> {
+    let asking = server.update.ask();
     let body = read(body)?;
     let stream = body.stream.unwrap_or(false);
     let asked = body.check(&server.model, server.grammar)?;
@@ -241,6 +256,7 @@ async fn chat(Shared(server): Shared<Arc<Server>>, body: Body<ChatRequest>) -> R
         last: None,
         server: server.clone(),
         span: tracing::Span::current(),
+        _asking: asking,
     };
     let number = server.requests.fetch_add(1, Ordering::Relaxed);
     let head = Head {
@@ -347,6 +363,8 @@ struct Reply {
     server: Arc<Server>,
     /// The request's: a streamed answer ends after its handler has.
     span: tracing::Span,
+    /// No update restarts the server before the answer's end.
+    _asking: Asking,
 }
 
 impl Reply {

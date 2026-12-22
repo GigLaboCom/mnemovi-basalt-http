@@ -1,0 +1,5 @@
+# Who may sign a release.json: the raw Ed25519 public keys, in hex, each after its id (the `kid` of
+# a signature, the first 8 bytes of the key's SHA-256). MnemoVi has the same two in it. The first
+# signs; the second is kept apart, to take its place.
+fac60accf0b3c0e1 1b0471754df0408e3dcf63c2c14353bc7bbe404d0cae009942f2a0b80effae81
+2f2a5735fa595e09 364753538c11b99c551ae3699afc3950e67fd61817e11ae8adfc8052f8e67760

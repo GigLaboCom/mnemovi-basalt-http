@@ -11,6 +11,9 @@ use reqwest::{Client, Response, StatusCode};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+#[path = "http/update.rs"]
+mod update;
+
 /// Long enough for any machine: it ends a test that hangs, and times nothing.
 const PATIENCE: Duration = Duration::from_secs(60);
 
@@ -119,6 +122,7 @@ fn command(dir: &Path, options: &[&str], engine_env: &[(&str, &str)]) -> Command
         .args(options)
         .env_remove("BASALT_HTTP_API_KEY")
         .env("BASALT_HTTP_BIND", "127.0.0.1:0")
+        .env("BASALT_HTTP_UPDATE", "off")
         .env("RUST_LOG", "info")
         .env("NO_COLOR", "1")
         .stdin(Stdio::piped())

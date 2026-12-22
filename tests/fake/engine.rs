@@ -3,18 +3,26 @@
 //! otherwise is chosen by that message. A picture is as many rows as it has
 //! bytes after its first eight, and an answer about pictures ends with the
 //! rows' file. Every line it is sent goes to the file `FAKE_LOG` names.
+//! With `--version` it is a server's newer version, `FAKE_VERSION`, that runs
+//! and says so and does nothing else.
 
 use std::io::{BufRead, Read, Write};
 use std::sync::mpsc;
 
 fn main() {
+    if std::env::args().any(|arg| arg == "--version") {
+        println!("basalt-http {}", std::env::var("FAKE_VERSION").expect("FAKE_VERSION"));
+        return;
+    }
     let mut log = std::fs::OpenOptions::new()
         .append(true)
         .create(true)
         .open(std::env::var_os("FAKE_LOG").expect("FAKE_LOG"))
         .expect("the log opens");
     writeln!(log, "START").unwrap();
-    if std::env::var_os("FAKE_BROKEN").is_some() {
+    // While this file is there: one start, which takes it away.
+    let once = std::env::var_os("FAKE_BROKEN_ONCE").is_some_and(|once| std::fs::remove_file(once).is_ok());
+    if once || std::env::var_os("FAKE_BROKEN").is_some() {
         eprintln!("the fake engine does not start");
         std::process::exit(3);
     }

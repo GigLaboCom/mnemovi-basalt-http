@@ -149,6 +149,8 @@ pub struct Handle {
     jobs: mpsc::Sender<Job>,
     orders: mpsc::UnboundedSender<Order>,
     pub state: watch::Receiver<State>,
+    /// What was last asked to be kept free of the card.
+    pub reserve: watch::Receiver<Option<u64>>,
 }
 
 impl Handle {
@@ -194,7 +196,7 @@ pub struct Engine {
     state: watch::Sender<State>,
     shutdown: CancellationToken,
     /// What was last asked to be kept free: a load starts with it.
-    reserve: Option<u64>,
+    reserve: watch::Sender<Option<u64>>,
     /// Who waits for the load under way.
     loads: Vec<oneshot::Sender<Answer>>,
 }
@@ -228,6 +230,7 @@ impl Engine {
         let (jobs, job_receiver) = mpsc::channel(queue);
         let (orders, order_receiver) = mpsc::unbounded_channel();
         let (state, watched) = watch::channel(State::Loading);
+        let (reserve, reserved) = watch::channel(None);
         let engine = Engine {
             config: Arc::new(config),
             text,
@@ -235,10 +238,10 @@ impl Engine {
             orders: order_receiver,
             state,
             shutdown,
-            reserve: None,
+            reserve,
             loads: Vec::new(),
         };
-        (engine, Handle { jobs, orders, state: watched })
+        (engine, Handle { jobs, orders, state: watched, reserve: reserved })
     }
 
     /// Run the engine until `shutdown`, from the start if `load`. One that
@@ -328,7 +331,7 @@ impl Engine {
     }
 
     fn keep(&mut self, mib: Option<u64>, reply: oneshot::Sender<Answer>) {
-        self.reserve = mib;
+        self.reserve.send_replace(mib);
         let _ = reply.send(Ok(None));
     }
 
@@ -376,8 +379,9 @@ impl Engine {
     /// Jobs, one after another, and between them the orders.
     async fn serve(&mut self, process: &mut Process, context: u64, mut first: Option<Job>) -> End {
         let mut memory = None;
-        if self.reserve.is_some() {
-            match process.lend(self.reserve).await {
+        let reserve = *self.reserve.borrow();
+        if reserve.is_some() {
+            match process.lend(reserve).await {
                 Ok(Ok(figures)) => memory = Some(figures),
                 Ok(Err(refused)) => tracing::warn!("the engine keeps the memory it started with: {refused}"),
                 Err(error) => return End::Died(error),
@@ -405,7 +409,7 @@ impl Engine {
                         Order::Unload(reply) => return End::Unload(reply),
                         Order::Reserve(mib, reply) => match process.lend(mib).await {
                             Ok(Ok(figures)) => {
-                                self.reserve = mib;
+                                self.reserve.send_replace(mib);
                                 memory = Some(figures);
                                 self.state.send_replace(State::Ready { context, memory: memory.clone() });
                                 let _ = reply.send(Ok(memory.clone()));
