@@ -29,11 +29,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: The tag is the version in Cargo.toml
+          fetch-depth: 0 # main, to look for the tag's commit there
+      - name: The tag is the version in Cargo.toml, on main
         if: github.ref_type == 'tag'
         run: |
           version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
           test "$GITHUB_REF_NAME" = "v$version"
+          git merge-base --is-ancestor HEAD origin/main
 
   build:
     needs: version

@@ -1,5 +1,7 @@
 # Every check, on each system a release is built for. It runs on a pull request,
 # on main, and before a release (release.yml calls it).
+# By hand on a Mac too: no release is built for one, but strata-http, whose server
+# is this library, is. GitHub does not always have a Mac, and nothing waits for it.
 name: ci
 
 on:
@@ -36,14 +38,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os:
-          [
-            ubuntu-24.04,
-            ubuntu-24.04-arm,
-            windows-2025,
-            windows-11-arm,
-            macos-26,
-          ]
+        os: [ubuntu-24.04, ubuntu-24.04-arm, windows-2025, windows-11-arm]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -55,6 +50,17 @@ jobs:
       - run: printf '%s\n' 'C:\Program Files\LLVM\bin' >> "$GITHUB_PATH"
         if: matrix.os == 'windows-11-arm'
         shell: bash
+      - run: cargo test --locked
+
+  macos:
+    if: github.event_name == 'workflow_dispatch' && github.workflow == 'ci'
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test --locked
 
   secrets:
